@@ -1,0 +1,51 @@
+name: Auto Deploy After Upstream Sync
+
+on:
+  workflow_run:
+    workflows: ["Upstream Sync"]
+    types:
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  trigger-deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if main HEAD has new commits since last deploy
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "SYNC_PAT is not set yet; skipping auto-dispatch. Add a single-repo Fine-Grained PAT (Actions: Read and write) as secret SYNC_PAT to enable unattended deploys."
+            echo "should_dispatch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          HEAD_SHA=$(gh api "repos/${REPO}/commits/main" --jq '.sha')
+          LAST_DEPLOY_SHA=$(gh api "repos/${REPO}/actions/workflows/deploy.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+
+          echo "main HEAD: ${HEAD_SHA}"
+          echo "last deploy run HEAD: ${LAST_DEPLOY_SHA}"
+
+          if [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "$LAST_DEPLOY_SHA" ]; then
+            echo "New commit detected after Upstream Sync."
+            echo "should_dispatch=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No new commit since last Deploy run; skipping."
+            echo "should_dispatch=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch Deploy to Cloudflare Workers
+        if: steps.check.outputs.should_dispatch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh workflow run deploy.yml -R "${REPO}" --ref main
+          echo "Dispatched deploy.yml on main."
