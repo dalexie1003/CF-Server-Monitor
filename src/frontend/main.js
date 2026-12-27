@@ -4,13 +4,14 @@ import router from './router'
 import { ADMIN_ENTRY_URL, isAdminPath } from './router/adminEntryUrl'
 import './styles/main.css'
 import './styles/light.css'
+import './styles/glass.css'
 import { STORAGE } from './utils/constants'
 import { applyDefaultLanguage, currentLang, normalizeLanguagePreference, resolveLanguagePreference, translations } from './utils/i18n'
 import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './utils/http'
-import { initConfig, hasMultipleApiBases } from './utils/config'
+import { initConfig, hasConfiguredApiBase, hasMultipleApiBases } from './utils/config'
 import { LAST_AGENT_VERSION, LAST_WORKERS_VERSION, VERSION, normalizeLiveSocketTimeoutMinutes } from './utils/api'
 import { resolveDisplayMode } from './utils/displayMode'
-import { applyCustomColors, getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from './utils/themeOptions'
+import { applyGlassThemeOptions, normalizeThemeOptions } from './utils/themeOptions'
 import { applyDefaultTheme } from './composables/useTheme'
 import {
   clearTurnstileToken,
@@ -29,50 +30,26 @@ const getTranslation = () => {
 
 const trans = () => getTranslation()
 
-const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-}[char]))
+const fallbackConfig = () => ({
+  turnstile_enabled: false,
+  turnstile_login_enabled: false,
+  turnstile_site_key: '',
+  display_mode: 'bar',
+  preferred_theme: 'auto',
+  default_language: 'auto',
+  version: '',
+  last_workers_version: '',
+  last_agent_version: '',
+  frontend_ws_timeout_minutes: 0,
+  custom_bg: '',
+  custom_bg_mobile: '',
+  theme_options: {},
+  verified: false
+})
 
-const renderMikusStartupLoading = (siteTitle) => {
-  const loading = document.getElementById('loading')
-  if (!loading || loading.dataset.mikusRendered === '1') return
-
-  const title = escapeHtml(String(siteTitle || 'CF Server Monitor').trim() || 'CF Server Monitor')
-  const loliUrl = getMikusAssetUrl('loli.gif')
-  const logoUrl = getMikusAssetUrl('miku.png')
-  loading.dataset.mikusRendered = '1'
-  loading.classList.add('mikus-startup')
-  loading.innerHTML = `
-    <div class="mikus-startup-loading">
-      <img class="mikus-startup-gif" src="${loliUrl}" alt="Loading">
-      <div class="mikus-startup-brand">
-        <img class="mikus-startup-logo" src="${logoUrl}" alt="">
-        <span>${title}</span>
-      </div>
-      <div class="mikus-startup-progress" aria-hidden="true">
-        <div class="mikus-startup-progress-fill"></div>
-      </div>
-      <div class="mikus-startup-status">$ Initializing...</div>
-    </div>
-  `
-}
-
-const applyStartupThemeOptions = (config) => {
-  const enabled = isMikusThemeEnabled(config?.theme_options)
-  setMikusThemeClass(enabled)
-  try {
-    applyCustomColors(config?.theme_options)
-  } catch (error) {
-    console.error('Failed to apply custom colors:', error)
-  }
-  if (enabled) {
-    renderMikusStartupLoading(config?.site_title)
-  }
-}
+const fallbackMultiSiteConfig = () => ({
+  ...fallbackConfig(), turnstile_api_index: 0, is_public: true, authorization: false, site_title: ''
+})
 
 async function fetchConfig() {
   try {
@@ -85,40 +62,8 @@ async function fetchConfig() {
       result = await http.get('/api/config', { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
     }
 
-    if (result.error) {
-      return {
-        turnstile_enabled: false,
-        turnstile_login_enabled: false,
-        turnstile_site_key: '',
-        display_mode: 'bar',
-        preferred_theme: 'auto',
-        default_language: 'auto',
-        version: '',
-        last_workers_version: '',
-        last_agent_version: '',
-        frontend_ws_timeout_minutes: 0,
-        theme_options: {},
-        verified: false
-      }
-    }
-
     const data = result.data
-    if (!data) {
-      return {
-        turnstile_enabled: false,
-        turnstile_login_enabled: false,
-        turnstile_site_key: '',
-        display_mode: 'bar',
-        preferred_theme: 'auto',
-        default_language: 'auto',
-        version: '',
-        last_workers_version: '',
-        last_agent_version: '',
-        frontend_ws_timeout_minutes: 0,
-        theme_options: {},
-        verified: false
-      }
-    }
+    if (result.error || !data) return fallbackConfig()
 
     const turnstileEnabled = isTurnstileValueEnabled(data.turnstile_enabled)
     const turnstileLoginEnabled = isTurnstileValueEnabled(data.turnstile_login_enabled)
@@ -160,31 +105,23 @@ async function fetchConfig() {
       verified,
       is_public: isPublic,
       authorization,
+      requires_login: !isPublic && !authorization,
       site_title: siteTitle,
       display_mode: displayMode,
       preferred_theme: preferredTheme,
       default_language: defaultLanguage,
       frontend_ws_timeout_minutes: frontendWsTimeoutMinutes,
+      custom_bg: data.custom_bg || '',
+      custom_bg_mobile: data.custom_bg_mobile || '',
       theme_options: themeOptions
     }
   } catch (e) {
     console.error('Failed to fetch config:', e)
   }
   return {
-    turnstile_enabled: false,
-    turnstile_login_enabled: false,
-    turnstile_site_key: '',
+    ...fallbackConfig(),
     custom_ct_name: '电信', custom_cu_name: '联通', custom_cm_name: '移动', custom_bd_name: 'BGP',
-    node_1_name: 'Node 1', node_2_name: 'Node 2', node_3_name: 'Node 3', node_4_name: 'Node 4',
-    display_mode: 'bar',
-    preferred_theme: 'auto',
-    default_language: 'auto',
-    version: '',
-    last_workers_version: '',
-    last_agent_version: '',
-    frontend_ws_timeout_minutes: 0,
-    theme_options: {},
-    verified: false
+    node_1_name: 'Node 1', node_2_name: 'Node 2', node_3_name: 'Node 3', node_4_name: 'Node 4'
   }
 }
 
@@ -253,7 +190,7 @@ const renderStartupTurnstile = async (siteKey, apiIndex) => {
     loading.innerHTML = `
       <div class="loading-content">
         <div class="loading-spinner"></div>
-        <div class="loading-text">$ Verifying...</div>
+        <div class="loading-text">Verifying…</div>
         <div id="turnstile-container" style="margin-top: 20px;"></div>
       </div>
     `
@@ -327,14 +264,17 @@ async function initApp() {
         last_agent_version: first.data.last_agent_version || '',
         verified: sharedTurnstileSite ? enabledTurnstileSites.every(site => site.verified) : first.data.verified === true,
         is_public: !privateAccess.hasPrivateSite,
-        authorization: !privateAccess.hasUnauthorizedPrivateSite,
+        authorization: results.some(r => !r.error && r.data?.authorization === true),
+        requires_login: privateAccess.hasUnauthorizedPrivateSite,
         site_title: first.data.site_title || '',
         display_mode: resolveDisplayMode(first.data),
         preferred_theme: ['dark', 'light', 'auto'].includes(String(first.data.preferred_theme || '').toLowerCase()) ? String(first.data.preferred_theme).toLowerCase() : 'auto',
         default_language: normalizeLanguagePreference(first.data.default_language),
         frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(first.data.frontend_ws_timeout_minutes),
+        custom_bg: first.data.custom_bg || '',
+        custom_bg_mobile: first.data.custom_bg_mobile || '',
         theme_options: normalizeThemeOptions(first.data.theme_options)
-      } : { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', turnstile_api_index: 0, version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
+      } : fallbackMultiSiteConfig()
       if (sharedTurnstileSite) {
         config.turnstile_enabled = true
         config.turnstile_site_key = sharedTurnstileSite.siteKey
@@ -344,15 +284,19 @@ async function initApp() {
       LAST_WORKERS_VERSION.value = config.last_workers_version || ''
       LAST_AGENT_VERSION.value = config.last_agent_version || ''
     } catch (_) {
-      config = { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', turnstile_api_index: 0, version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
+      config = fallbackMultiSiteConfig()
     }
   } else {
     config = await fetchConfig()
   }
 
-  applyDefaultTheme(config?.preferred_theme)
+  const mode = config?.theme_options?.appearance_mode
+  const appearanceMode = typeof mode === 'string' ? mode.trim().toLowerCase() : ''
+  const effectiveDefaultTheme = ['auto', 'light', 'dark'].includes(appearanceMode)
+    ? appearanceMode : config?.preferred_theme
+  applyDefaultTheme(effectiveDefaultTheme)
+  applyGlassThemeOptions(config?.theme_options)
   await applyDefaultLanguage(config?.default_language)
-  applyStartupThemeOptions(config)
 
   // 仅全局模式需要在启动时验证 Turnstile；登录模式在 Admin 页面的登录表单中验证
   if (config.turnstile_enabled) {
@@ -371,8 +315,8 @@ async function initApp() {
   app.provide('appConfig', config || {})
   app.use(router)
   app.mount('#app').$nextTick(() => {
-    if (!isAdmin && !config.is_public && !config.authorization) {
-      window.location.replace(ADMIN_ENTRY_URL)
+    if (!isAdmin && config.requires_login) {
+      window.location.replace(hasConfiguredApiBase() ? '/#/admin' : ADMIN_ENTRY_URL)
     }
     const loading = document.getElementById('loading')
     if (loading) {

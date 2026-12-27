@@ -34,7 +34,8 @@ function buildDirective(name, sources) {
 }
 
 export function normalizeCspOrigin(value) {
-  const raw = String(value || '').trim();
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
   if (!raw || /[\s;"']/.test(raw)) return '';
   try {
     const url = new URL(raw);
@@ -48,7 +49,8 @@ export function normalizeCspOrigin(value) {
 }
 
 export function parseCspOrigins(value) {
-  return [...new Set(String(value || '')
+  if (typeof value !== 'string') return [];
+  return [...new Set(value
     .split(',')
     .map(normalizeCspOrigin)
     .filter(Boolean))];
@@ -84,7 +86,7 @@ export function buildCspHeader({ staticDomains = [], apiDomains = [] } = {}) {
 }
 
 export function injectTitle(html, title) {
-  if (!title) return html;
+  if (typeof title !== 'string' || !title) return html;
   return html.replace(/<title>.*?<\/title>/, `<title>${String(title).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}</title>`);
 }
 
@@ -101,8 +103,108 @@ export function injectApiBase(html, apiBases) {
   return `${meta}\n${html}`;
 }
 
-function escapeCssUrl(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"');
+export function isVideoMediaUrl(url) {
+  if (typeof url !== 'string') return false;
+  const path = url.trim().split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/]*/i, '');
+  return /\.(mp4|webm)$/i.test(path);
+}
+
+const RASTER_DATA_URL = /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+function sanitizeWallpaperUrl(value, allowInline = false) {
+  // 浏览器会把反斜杠当成路径分隔符，不能让 /\host 绕过对 //host 的限制。
+  if (typeof value !== 'string' || /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value)) return '';
+  const url = value.trim();
+  if (allowInline && RASTER_DATA_URL.test(url)) return url;
+  if (url.startsWith('/')) return url.startsWith('//') ? '' : url;
+  if (!/^https?:\/\/[^/\s]/i.test(url)) return '';
+  try {
+    new URL(url);
+    return url;
+  } catch {
+    return '';
+  }
+}
+
+export function parseWallpaperUrlList(raw, allowInline = false) {
+  const entries = Array.isArray(raw) ? raw : [raw];
+  return entries
+    .flatMap(value => typeof value === 'string' ? value.split(/[\r\n]+/) : [])
+    .flatMap(line => /^\s*data:/i.test(line) ? [line] : line.split(','))
+    .map(value => sanitizeWallpaperUrl(value, allowInline))
+    .filter(Boolean);
+}
+
+export function escapeHtml(str) {
+  return (typeof str === 'string' ? str : '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildImagePreload(url, media = '') {
+  const mediaAttr = media ? ` media="${media}"` : '';
+  return `<link rel="preload" as="image" fetchpriority="high" href="${escapeHtml(url)}"${mediaAttr}>`;
+}
+
+export function buildWallpaperPreloadTags(options = {}) {
+  try {
+    return renderWallpaperPreloads(options);
+  } catch {
+    // 资源提示是可选优化，第三方主题配置异常时仍要能打开首页和后台。
+    return '';
+  }
+}
+
+function renderWallpaperPreloads({ customBg, customBgMobile, themeOptions, cspStatic }) {
+  const desktopUrls = parseWallpaperUrlList(themeOptions?.bg_desktop_urls, true);
+  const mobileUrls = parseWallpaperUrlList(themeOptions?.bg_mobile_urls, true);
+  const poster = sanitizeWallpaperUrl(themeOptions?.bg_poster_url, true);
+  const desktopFallback = sanitizeWallpaperUrl(customBg, true);
+  const mobileFallback = sanitizeWallpaperUrl(customBgMobile, true);
+
+  // 轮播和备用壁纸只预连接，首屏图片才触发预加载。
+  const origins = new Set(parseCspOrigins(cspStatic));
+  for (const url of [...desktopUrls, ...mobileUrls, poster, desktopFallback, mobileFallback]) {
+    if (/^https:\/\//i.test(url)) origins.add(new URL(url).origin);
+  }
+
+  const tags = [];
+  for (const origin of origins) {
+    const href = escapeHtml(origin);
+    tags.push(`<link rel="preconnect" href="${href}" crossorigin>`);
+    tags.push(`<link rel="dns-prefetch" href="${href}">`);
+  }
+
+  // 内嵌图仍占据首屏位置，但无需发起网络请求。
+  const disableVideo = themeOptions?.mobile_disable_video_bg;
+  const skipVideos = disableVideo === true || disableVideo === 1 ||
+    (typeof disableVideo === 'string' && /^(true|1)$/i.test(disableVideo.trim()));
+  const desktop = desktopUrls[0] || desktopFallback;
+  const mobile = skipVideos
+    ? [...mobileUrls, mobileFallback, ...desktopUrls, desktopFallback, poster].find(url => url && !isVideoMediaUrl(url))
+    : mobileUrls[0] || mobileFallback || desktop;
+  const preloadImage = url => {
+    const image = isVideoMediaUrl(url) ? poster : url;
+    return image && !isVideoMediaUrl(image) && !/^data:/i.test(image) ? image : '';
+  };
+  const desktopImage = preloadImage(desktop);
+  const mobileImage = preloadImage(mobile);
+  if (desktopImage && mobileImage && desktopImage !== mobileImage) {
+    tags.push(buildImagePreload(desktopImage, '(min-width: 768px)'));
+    tags.push(buildImagePreload(mobileImage, '(max-width: 767px)'));
+  } else if (desktopImage || mobileImage) {
+    tags.push(buildImagePreload(desktopImage || mobileImage));
+  }
+
+  return tags.join('\n');
+}
+
+function safeBackgroundUrl(value) {
+  if (typeof value !== 'string' || /[<>"']/.test(value)) return '';
+  return sanitizeWallpaperUrl(value, true);
 }
 
 function buildBodyBackgroundRule(safeUrl) {
@@ -114,22 +216,15 @@ function buildMobileFixedBackgroundRules(safeUrl) {
 }
 
 export function buildBackgroundStyle(url, mobileUrl = '') {
-  const desktop = String(url || '').trim();
-  const mobile = String(mobileUrl || '').trim();
-  if (!desktop && !mobile) return '';
+  const desktop = safeBackgroundUrl(url);
+  const mobile = safeBackgroundUrl(mobileUrl) || desktop;
 
   const rules = [];
-  let mobileBackground = '';
-  if (desktop) {
-    const safe = escapeCssUrl(desktop);
-    rules.push(buildBodyBackgroundRule(safe));
-    mobileBackground = safe;
+  if (desktop && !isVideoMediaUrl(desktop)) {
+    rules.push(buildBodyBackgroundRule(desktop));
   }
-  if (mobile) {
-    mobileBackground = escapeCssUrl(mobile);
+  if (mobile && !isVideoMediaUrl(mobile)) {
+    rules.push(`@media (max-width: 767px){${buildMobileFixedBackgroundRules(mobile)}}`);
   }
-  if (mobileBackground) {
-    rules.push(`@media (max-width: 767px){${buildMobileFixedBackgroundRules(mobileBackground)}}`);
-  }
-  return `<style>${rules.join('')}</style>`;
+  return rules.length ? `<style>${rules.join('')}</style>` : '';
 }

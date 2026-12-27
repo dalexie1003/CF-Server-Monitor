@@ -4,6 +4,8 @@ import { STORAGE } from './constants'
 const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
 const TURNSTILE_TOKEN_KEY = STORAGE.TURNSTILE_TOKEN
 const TURNSTILE_VERIFIED_KEY = STORAGE.TURNSTILE_VERIFIED
+const REVERIFY_TIMESTAMP = 'cfsm_turnstile_reloaded_at'
+const REVERIFY_INTERVAL_MS = 15_000
 
 let turnstileScriptPromise = null
 
@@ -21,6 +23,22 @@ export const getTurnstileToken = () => localStorage.getItem(TURNSTILE_TOKEN_KEY)
 
 export const clearTurnstileToken = () => {
   localStorage.removeItem(TURNSTILE_TOKEN_KEY)
+}
+
+// 保存主题和读取历史共用同一个标签页冷却期。无法持久化时间戳时交给用户手动刷新。
+export const reloadForTurnstile = () => {
+  try {
+    clearTurnstileToken()
+    localStorage.removeItem(TURNSTILE_VERIFIED_KEY)
+    const now = Date.now()
+    const last = sessionStorage.getItem(REVERIFY_TIMESTAMP)
+    if (last !== null && now - Number(last) < REVERIFY_INTERVAL_MS) return false
+    sessionStorage.setItem(REVERIFY_TIMESTAMP, String(now))
+    window.location.reload()
+    return true
+  } catch {
+    return false
+  }
 }
 
 export const hasSharedTurnstileVerified = () => !!localStorage.getItem(TURNSTILE_VERIFIED_KEY)

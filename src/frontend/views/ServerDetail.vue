@@ -1,392 +1,308 @@
 <template>
-  <div class="container">
-    <TerminalHeader :title="server.name || 'Loading...'" />
-    
-    <div v-if="loading" class="loading-state">
-      <div class="loading-spinner"></div>
-      <div class="loading-text">$ {{ trans.loading }}</div>
-    </div>
+  <div class="detail-page">
+    <GlassNavbar :title="server.name || trans.loading || 'Loading...'" :theme-options="themeOptions" :api-index="apiIndex" mode="detail" />
 
-    <template v-else>
-    
-    <div class="nav-bar">
-      <router-link to="/" class="back-btn">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="15 18 9 12 15 6"></polyline>
-        </svg>
-        {{ trans.back }}
-      </router-link>
-      <div class="time-selector" v-show="historyLoaded" id="time-selector">
-        <button 
-          v-for="option in timeOptions" 
-          :key="option.hours"
-          class="time-btn"
-          :class="{ active: currentHours === option.hours }"
-          @click="setTimeRange(option.hours)"
-        >{{ option.label }}</button>
-      </div>
-    </div>
+    <main class="detail-content">
+      <nav class="detail-nav">
+        <router-link to="/" class="detail-back">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="m15 18-6-6 6-6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          {{ backLabel }}
+        </router-link>
+        <div v-if="historyLoaded" class="detail-ranges" role="group" :aria-label="trans.timeRange || 'Time range'">
+          <button
+            v-for="option in timeOptions"
+            :key="option.hours"
+            type="button"
+            :aria-pressed="currentHours === option.hours"
+            @click="setTimeRange(option.hours)"
+          >{{ option.label }}</button>
+        </div>
+      </nav>
 
-    <div class="host-card">
-      <div class="host-card-header">
-        <div class="host-name">
-          <span class="prompt">root@</span>
-          <span v-if="server.region && server.region !== 'xx'" class="country-os-icons">
-            <img :src="getPublicAssetUrl('flags/' + getFlagRegionCode(server.region) + '.svg')" :alt="server.region" class="flag-img">
-            <OsIcon :os="server.os" />
-          </span>
-          <span v-else class="country-os-icons">
-            <span class="flag-fallback">🏳️</span>
-            <OsIcon :os="server.os" />
-          </span>
-          <span>{{ server.name || 'Loading...' }}</span>
-          <span style="color: var(--text-muted);">:~#</span>
-        </div>
-        <span class="status-badge" :class="{ online: isOnline, offline: !isOnline }">
-          <span class="pulse-dot" :class="{ online: isOnline, offline: !isOnline }"></span>
-          <span>{{ isOnline ? trans.online : trans.offline }}</span>
-        </span>
+      <div v-if="loading" class="detail-state" role="status">
+        <span class="detail-spinner" aria-hidden="true"></span>
+        {{ trans.loading || 'Loading...' }}
       </div>
-      <div class="sysinfo-grid" id="info-panel">
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">⏱ {{ trans.uptime }}</span>
-          <span class="sysinfo-value">{{ formatUptime(server.boot_time) }}</span>
-        </div>
-        <div class="sysinfo-item" v-if="server.expire_date">
-          <span class="sysinfo-label">📅 {{ trans.expire }}</span>
-          <span class="sysinfo-value" :class="{ 'expired': isExpired }">{{ expireDaysText }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">💻 {{ trans.os }} / {{ trans.architecture }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ server.os || 'N/A' }} / {{ server.arch || 'N/A' }}</span>
-        </div>
-        <div class="sysinfo-item" v-if="server.kernel_version">
-          <span class="sysinfo-label">🧩 {{ trans.kernelVersion || 'Kernel' }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ server.kernel_version }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">🔧 {{ trans.cpuInfo }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ server.cpu_info || 'N/A' }} x {{ server.cpu_cores || 'N/A' }}</span>
-        </div>
-        <div class="sysinfo-item" v-if="hasGpuData">
-          <span class="sysinfo-label">🎮 {{ trans.gpuInfo || 'GPU Info' }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ gpuInfoText }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">💾 {{ trans.totalDiskRam }}</span>
-          <span class="sysinfo-value">{{ formatBytes(server.disk_total*1024*1024) }} / {{ formatBytes(server.ram_total*1024*1024) }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">📊 {{ trans.loadAvg }}</span>
-          <span class="sysinfo-value highlight">{{ server.load_avg || '0.00 0.00 0.00' }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">🌐 {{ trans.totalTraffic }}</span>
-          <span class="sysinfo-value sysinfo-small">↓ {{ formatBytes(server.net_rx) }} / ↑ {{ formatBytes(server.net_tx) }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">⚡ {{ trans.realtimeSpeed }}</span>
-          <span class="sysinfo-value sysinfo-small">↓ {{ formatBytes(server.net_in_speed) }}/s / ↑ {{ formatBytes(server.net_out_speed) }}/s</span>
-        </div>
-        <div class="sysinfo-item" v-if="server.net_rx_monthly">
-          <span class="sysinfo-label">📊 {{ trans.monthlyTraffic }}</span>
-          <span class="sysinfo-value sysinfo-small">↓ {{ formatBytes(server.net_rx_monthly) }} / ↑ {{ formatBytes(server.net_tx_monthly) }}</span>
-        </div>
-        <div class="sysinfo-item" v-if="server.net_rx_monthly">
-          <span class="sysinfo-label">📦 {{ trans.monthlyTrafficLimit }}</span>
-          <span class="sysinfo-value sysinfo-small">
-            {{ formatBytes(trafficUsageBytes) }}
-            /
-            {{ server.traffic_limit ? formatBytes(server.traffic_limit * 1024 * 1024 * 1024) : 'Unlimited' }}
-          </span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">🕐 {{ trans.bootTime }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ formatTimestamp(server.boot_time) }}</span>
-        </div>
-        <div class="sysinfo-item">
-          <span class="sysinfo-label">⏰ {{ trans.lastUpdate }}</span>
-          <span class="sysinfo-value sysinfo-small">{{ lastUpdateText }}</span>
-        </div>
-      </div>
-    </div>
+      <div v-else-if="loadFailed" class="detail-state" role="alert">{{ trans.noData || 'No data available' }}</div>
 
-    <div class="charts-container">
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('cpu') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.cpuUsage }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ cpuPercent }}%</span>
-            <ChartExpandButton :expanded="isChartExpanded('cpu')" @toggle="toggleChartExpanded('cpu')" />
-          </div>
+      <template v-else>
+        <div v-if="historyVerificationFailed" class="detail-state detail-bad" role="alert">
+          {{ trans.verificationFailed }} {{ trans.refreshToRetry }}
         </div>
-        <div class="chart-body">
-          <canvas ref="cpuChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('ram') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.memoryUsage }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="chart-current-value-container">
-              <span class="chart-current-value">{{ ramPercent }}%</span>
-              <div class="chart-subtitle">{{ trans.swap }}: {{ server.swap_used || '0' }} / {{ server.swap_total || '0' }} MiB</div>
+        <section class="detail-host-card">
+          <div class="detail-host-header">
+            <div class="detail-identity">
+              <div class="detail-host-name">
+                <img v-if="flagUrl && !flagFailed" :src="flagUrl" :alt="server.region" class="detail-flag" @error="flagFailed = true">
+                <svg v-else width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <ellipse cx="12" cy="12" rx="4" ry="9" />
+                  <path d="M3 12h18" />
+                </svg>
+                <OsIcon :os="server.os" />
+                <h1>{{ server.name || serverId }}</h1>
+              </div>
+              <div class="detail-badges">
+                <span v-if="server.server_group" class="detail-group">{{ server.server_group }}</span>
+                <span v-if="agentVersion">{{ agentVersion }}</span>
+                <span v-if="String(server.ip_v4 ?? '').trim() === '1'">IPv4</span>
+                <span v-if="String(server.ip_v6 ?? '').trim() === '1'">IPv6</span>
+                <span v-for="tag in tags" :key="tag">{{ tag }}</span>
+              </div>
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('ram')" @toggle="toggleChartExpanded('ram')" />
+            <span class="detail-status" :class="isOnline ? 'detail-good' : 'detail-bad'">
+              {{ isOnline ? trans.online : trans.offline }}
+            </span>
           </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="ramChartRef"></canvas>
-        </div>
-      </div>
 
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('net') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.networkTraffic }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="net-indicator">
-              <span class="net-down">▼ {{ formatBytes(server.net_in_speed) }}/s</span>
-              <span class="net-up">▲ {{ formatBytes(server.net_out_speed) }}/s</span>
+          <dl class="detail-info-grid">
+            <div>
+              <dt>{{ trans.os }} / {{ trans.architecture }}</dt>
+              <dd>{{ server.os || '—' }} / {{ server.arch || '—' }}</dd>
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('net')" @toggle="toggleChartExpanded('net')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="netChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('load') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.loadAvgMonitor }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="load-avg-row">
-              <span class="load-1m">{{ trans.load1m }} <b>{{ (parseLoadAvg(server.load_avg)[0] || 0).toFixed(2) }}</b></span>
-              <span class="load-5m">{{ trans.load5m }} <b>{{ (parseLoadAvg(server.load_avg)[1] || 0).toFixed(2) }}</b></span>
-              <span class="load-15m">{{ trans.load15m }} <b>{{ (parseLoadAvg(server.load_avg)[2] || 0).toFixed(2) }}</b></span>
+            <div v-if="server.kernel_version">
+              <dt>{{ trans.kernelVersion || 'Kernel' }}</dt>
+              <dd>{{ server.kernel_version }}</dd>
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('load')" @toggle="toggleChartExpanded('load')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="loadChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('disk') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.diskUsage }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="chart-current-value-container">
-              <span class="chart-current-value">{{ diskPercent }}%</span>
-              <div class="chart-subtitle">{{ trans.used }} {{ formatBytes(server.disk_used*1024*1024) }} / {{ formatBytes(server.disk_total*1024*1024) }}</div>
+            <div>
+              <dt>{{ trans.cpuInfo }}</dt>
+              <dd>{{ server.cpu_info || '—' }} × {{ server.cpu_cores || '—' }}</dd>
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('disk')" @toggle="toggleChartExpanded('disk')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="diskChartRef"></canvas>
-        </div>
-      </div>
+            <div v-if="hasGpuData">
+              <dt>{{ trans.gpuInfo || 'GPU' }}</dt>
+              <dd>{{ gpuInfoText }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.ram || 'RAM' }} / {{ trans.disk || 'Disk' }}</dt>
+              <dd>{{ formatMiB(server.ram_total) }} / {{ formatMiB(server.disk_total) }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.loadAvg }}</dt>
+              <dd>{{ server.load_avg || '0.00 0.00 0.00' }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.realtimeSpeed }}</dt>
+              <dd>↓ {{ formatBytes(server.net_in_speed) }}/s / ↑ {{ formatBytes(server.net_out_speed) }}/s</dd>
+            </div>
+            <div v-if="hasMonthlyTraffic">
+              <dt>{{ trans.monthlyTraffic }}</dt>
+              <dd>↓ {{ formatBytes(server.net_rx_monthly) }} / ↑ {{ formatBytes(server.net_tx_monthly) }}</dd>
+            </div>
+            <div v-if="hasMonthlyTraffic || isReported(server.traffic_limit)">
+              <dt>{{ trans.monthlyTrafficLimit }}</dt>
+              <dd>{{ formatBytes(trafficUsageBytes) }} / {{ server.traffic_limit > 0 ? formatBytes(server.traffic_limit * 1024 ** 3) : trans.unlimited || '∞' }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.totalTraffic }}</dt>
+              <dd>↓ {{ formatBytes(server.net_rx) }} / ↑ {{ formatBytes(server.net_tx) }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.uptime }}</dt>
+              <dd>{{ formatUptime(server.boot_time) }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.bootTime }}</dt>
+              <dd>{{ formatTimestamp(server.boot_time) }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.expire }}</dt>
+              <dd :class="expiry.tone" :title="server.expire_date || undefined">{{ expiry.text }}</dd>
+            </div>
+            <div>
+              <dt>{{ trans.lastUpdate }}</dt>
+              <dd>{{ lastUpdateText || '—' }}</dd>
+            </div>
+          </dl>
+        </section>
 
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('diskIo') }" v-show="hasDiskIoData">
-        <div class="chart-card-header disk-io-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.diskIo || 'Disk IO' }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="ping-indicator">
-              <span class="net-down">R <b>{{ formatBytes(diskIo.read_bps) }}/s</b></span>
-              <span class="net-up">W <b>{{ formatBytes(diskIo.write_bps) }}/s</b></span>
-              <span class="conn-tcp">IOPS <b>{{ formatDiskIoNumber(diskIo.read_iops) }}/{{ formatDiskIoNumber(diskIo.write_iops) }}</b></span>
-              <span class="conn-udp">await <b>{{ formatDiskIoNumber(diskIo.await_ms) }}ms</b></span>
+        <div class="detail-charts-grid" :aria-busy="historyPending">
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('cpu') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.cpuUsage }}</h2>
+              <strong :class="usageTone(cpuPercent)">{{ cpuPercent }}%</strong>
+              <ChartExpandButton :expanded="isChartExpanded('cpu')" @toggle="toggleChartExpanded('cpu')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="cpuChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('ram') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.memoryUsage }}</h2>
+              <div class="detail-reading">
+                <strong :class="usageTone(ramPercent)">{{ ramPercent }}%</strong>
+                <small>{{ trans.swapLabel || trans.swap || 'Swap' }} {{ server.swap_used ?? 0 }} / {{ server.swap_total ?? 0 }} MiB</small>
+              </div>
+              <ChartExpandButton :expanded="isChartExpanded('ram')" @toggle="toggleChartExpanded('ram')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="ramChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('net') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.networkTraffic }}</h2>
+              <div class="detail-readings">
+                <span>↓ {{ formatBytes(server.net_in_speed) }}/s</span>
+                <span>↑ {{ formatBytes(server.net_out_speed) }}/s</span>
+              </div>
+              <ChartExpandButton :expanded="isChartExpanded('net')" @toggle="toggleChartExpanded('net')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="netChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('load') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.loadAvgMonitor }}</h2>
+              <div class="detail-readings">
+                <span v-for="(load, index) in parseLoadAvg(server.load_avg)" :key="index">
+                  {{ [trans.load1m, trans.load5m, trans.load15m][index] }} <b>{{ load.toFixed(2) }}</b>
+                </span>
+              </div>
+              <ChartExpandButton :expanded="isChartExpanded('load')" @toggle="toggleChartExpanded('load')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="loadChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('disk') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.diskUsage }}</h2>
+              <div class="detail-reading">
+                <strong :class="usageTone(diskPercent)">{{ diskPercent }}%</strong>
+                <small>{{ trans.used }} {{ formatMiB(server.disk_used) }} / {{ formatMiB(server.disk_total) }}</small>
+              </div>
+              <ChartExpandButton :expanded="isChartExpanded('disk')" @toggle="toggleChartExpanded('disk')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="diskChartRef"></canvas></div>
+          </section>
+
+          <section v-show="hasDiskIoData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('diskIo') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.diskIo || 'Disk IO' }}</h2>
+              <ChartExpandButton :expanded="isChartExpanded('diskIo')" @toggle="toggleChartExpanded('diskIo')" />
+            </div>
+            <div class="detail-readings">
+              <span>R <b>{{ formatBytes(diskIo.read_bps) }}/s</b></span>
+              <span>W <b>{{ formatBytes(diskIo.write_bps) }}/s</b></span>
+              <span>IOPS <b>{{ formatDiskIoNumber(diskIo.read_iops) }}/{{ formatDiskIoNumber(diskIo.write_iops) }}</b></span>
+              <span>await <b>{{ formatDiskIoNumber(diskIo.await_ms) }}ms</b></span>
               <span>util <b>{{ formatDiskIoNumber(diskIo.util) }}%</b></span>
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('diskIo')" @toggle="toggleChartExpanded('diskIo')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="diskIoChartRef"></canvas>
-        </div>
-      </div>
+            <div class="detail-chart-body"><canvas ref="diskIoChartRef"></canvas></div>
+          </section>
 
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('gpu') }" v-show="hasGpuData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.gpuUsage || 'GPU Usage' }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ gpuPercentText }}</span>
-            <ChartExpandButton :expanded="isChartExpanded('gpu')" @toggle="toggleChartExpanded('gpu')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="gpuChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('gpuMem') }" v-show="hasGpuMemData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.gpuMemory || 'GPU Memory' }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ gpuMemText }}</span>
-            <ChartExpandButton :expanded="isChartExpanded('gpuMem')" @toggle="toggleChartExpanded('gpuMem')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="gpuMemChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('gpuClock') }" v-show="hasGpuClockData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.gpuClock || 'GPU SM Clock' }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ gpuClockText }}</span>
-            <ChartExpandButton :expanded="isChartExpanded('gpuClock')" @toggle="toggleChartExpanded('gpuClock')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="gpuClockChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('gpuPower') }" v-show="hasGpuPowerData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.gpuPower || 'GPU Power' }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ gpuPowerText }}</span>
-            <ChartExpandButton :expanded="isChartExpanded('gpuPower')" @toggle="toggleChartExpanded('gpuPower')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="gpuPowerChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('proc') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.processes }}
-          </span>
-          <div class="chart-header-actions">
-            <span class="chart-current-value">{{ server.processes || '0' }}</span>
-            <ChartExpandButton :expanded="isChartExpanded('proc')" @toggle="toggleChartExpanded('proc')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="procChartRef"></canvas>
-        </div>
-      </div>
-
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('conn') }">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.connections }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="net-indicator">
-              <span class="conn-tcp">TCP <b>{{ server.tcp_conn || '0' }}</b></span>
-              <span class="conn-udp">UDP <b>{{ server.udp_conn || '0' }}</b></span>
+          <section v-show="hasGpuData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('gpu') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.gpuUsage || 'GPU Usage' }}</h2>
+              <strong>{{ gpuPercentText }}</strong>
+              <ChartExpandButton :expanded="isChartExpanded('gpu')" @toggle="toggleChartExpanded('gpu')" />
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('conn')" @toggle="toggleChartExpanded('conn')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="connChartRef"></canvas>
-        </div>
-      </div>
+            <div class="detail-chart-body"><canvas ref="gpuChartRef"></canvas></div>
+          </section>
 
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('ping') }" v-show="hasPingData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.latencyMonitor }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="ping-indicator">
-              <span v-for="item in visiblePingStats" :key="item.field" :class="item.className">
-                {{ item.label }} <b>{{ item.value !== null ? item.value + 'ms' : 'Timeout' }}</b>
-              </span>
+          <section v-show="hasGpuMemData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('gpuMem') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.gpuMemory || 'GPU Memory' }}</h2>
+              <strong>{{ gpuMemText }}</strong>
+              <ChartExpandButton :expanded="isChartExpanded('gpuMem')" @toggle="toggleChartExpanded('gpuMem')" />
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('ping')" @toggle="toggleChartExpanded('ping')" />
-          </div>
-        </div>
-        <div class="chart-body">
-          <canvas ref="pingChartRef"></canvas>
-        </div>
-      </div>
+            <div class="detail-chart-body"><canvas ref="gpuMemChartRef"></canvas></div>
+          </section>
 
-      <div class="chart-card" :class="{ 'full-width': isChartExpanded('loss') }" v-show="hasLossData">
-        <div class="chart-card-header">
-          <span class="chart-title">
-            <span class="chart-title-icon">▸</span>
-            {{ trans.packetLoss || 'Packet Loss' }}
-          </span>
-          <div class="chart-header-actions">
-            <div class="ping-indicator">
-              <span v-for="item in visibleLossStats" :key="item.field" :class="item.className">
-                {{ item.label }} <b>{{ item.value }}%</b>
-              </span>
+          <section v-show="hasGpuClockData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('gpuClock') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.gpuClock || 'GPU SM Clock' }}</h2>
+              <strong>{{ gpuClockText }}</strong>
+              <ChartExpandButton :expanded="isChartExpanded('gpuClock')" @toggle="toggleChartExpanded('gpuClock')" />
             </div>
-            <ChartExpandButton :expanded="isChartExpanded('loss')" @toggle="toggleChartExpanded('loss')" />
-          </div>
+            <div class="detail-chart-body"><canvas ref="gpuClockChartRef"></canvas></div>
+          </section>
+
+          <section v-show="hasGpuPowerData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('gpuPower') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.gpuPower || 'GPU Power' }}</h2>
+              <strong>{{ gpuPowerText }}</strong>
+              <ChartExpandButton :expanded="isChartExpanded('gpuPower')" @toggle="toggleChartExpanded('gpuPower')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="gpuPowerChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('proc') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.processes }}</h2>
+              <strong>{{ server.processes ?? 0 }}</strong>
+              <ChartExpandButton :expanded="isChartExpanded('proc')" @toggle="toggleChartExpanded('proc')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="procChartRef"></canvas></div>
+          </section>
+
+          <section class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('conn') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.connections }}</h2>
+              <div class="detail-readings">
+                <span>TCP <b>{{ server.tcp_conn ?? 0 }}</b></span>
+                <span>UDP <b>{{ server.udp_conn ?? 0 }}</b></span>
+              </div>
+              <ChartExpandButton :expanded="isChartExpanded('conn')" @toggle="toggleChartExpanded('conn')" />
+            </div>
+            <div class="detail-chart-body"><canvas ref="connChartRef"></canvas></div>
+          </section>
+
+          <section ref="latencySectionRef" v-show="hasPingData" class="detail-chart-card detail-latency" :class="{ 'detail-expanded': isChartExpanded('ping') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.latencyMonitor }}</h2>
+              <ChartExpandButton :expanded="isChartExpanded('ping')" @toggle="toggleChartExpanded('ping')" />
+            </div>
+            <ul class="detail-summary" :aria-label="trans.latencySummaryTitle || 'Latency Summary'">
+              <li v-for="line in pingLines" :key="line.key">
+                <b>{{ line.label }}</b> ·
+                <span :class="latencyTone(line.avg)">
+                  {{ trans.latencyAvg || (isChinese ? '均' : 'Avg') }}
+                  {{ line.avg === null ? trans.timeout || (isChinese ? '超时' : 'Timeout') : formatLatencyMs(line.avg) }}
+                </span>
+                <template v-if="line.hasPingSamples">
+                  <span>/ {{ trans.latencyMin || (isChinese ? '最小' : 'Min') }} {{ formatLatencyMs(line.min) }}</span>
+                  <span>/ {{ trans.latencyMax || (isChinese ? '最大' : 'Max') }} {{ formatLatencyMs(line.max) }}</span>
+                </template>
+                <span v-if="line.hasLossSamples || line.lossTimeoutCount > 0">/ {{ trans.latencyAvgLoss || (isChinese ? '丢包' : 'Loss') }}
+                  <b :class="lossTone(line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
+                </span>
+              </li>
+            </ul>
+            <div class="detail-chart-body"><canvas ref="pingChartRef"></canvas></div>
+          </section>
+
+          <section v-show="hasLossData" class="detail-chart-card" :class="{ 'detail-expanded': isChartExpanded('loss') }">
+            <div class="detail-chart-header">
+              <h2>{{ trans.packetLoss || 'Packet Loss' }}</h2>
+              <ChartExpandButton :expanded="isChartExpanded('loss')" @toggle="toggleChartExpanded('loss')" />
+            </div>
+            <ul class="detail-summary">
+              <li v-for="line in lossLines" :key="line.key">
+                {{ line.label }} <b :class="lossTone(line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
+              </li>
+            </ul>
+            <div class="detail-chart-body"><canvas ref="lossChartRef"></canvas></div>
+          </section>
         </div>
-        <div class="chart-body">
-          <canvas ref="lossChartRef"></canvas>
-        </div>
-      </div>
-    </div>
-    </template>
+      </template>
+    </main>
 
     <Footer />
 
-    <div id="loginRequiredModal" class="modal-overlay" :class="{ active: showLoginModal }">
-      <div class="modal-dialog">
-        <div class="modal-header">
-          <div class="modal-title">$ sudo login</div>
-          <button class="modal-close" @click="showLoginModal = false">✕</button>
-        </div>
-        <div class="modal-body-content">
-          <p class="modal-body-text">{{ trans.loginRequired }}</p>
-        </div>
-        <div class="modal-footer flex-justify-between">
-          <button @click="goToLogin" class="btn btn-primary">{{ trans.login }}</button>
-          <button @click="showLoginModal = false" class="btn">{{ trans.cancel }}</button>
-        </div>
+    <dialog ref="loginDialog" class="detail-modal-dialog" aria-labelledby="detail-login-title" @close="showLoginModal = false">
+      <h2 id="detail-login-title">{{ trans.loginRequiredTitle || trans.login || 'Login Required' }}</h2>
+      <p>{{ trans.loginRequired }}</p>
+      <div class="detail-modal-actions">
+        <button type="button" @click="showLoginModal = false">{{ trans.cancel }}</button>
+        <button type="button" class="detail-primary" @click="goToLogin">{{ trans.login || 'Login' }}</button>
       </div>
-    </div>
+    </dialog>
 
     <LiveConnectionTimeoutModal
+      class="detail-modal-overlay"
+      :aria-labelledby="null"
+      :aria-label="trans.liveConnectionTimeoutTitle || 'Connection timed out'"
       :show="showLiveTimeoutModal"
       :trans="trans"
       @close="closeLiveConnection"
@@ -396,45 +312,56 @@
 </template>
 
 <script setup>
-import { ref, computed, inject, onMounted, onUnmounted, watch, nextTick, h } from 'vue'
+import { ref, shallowRef, computed, inject, onMounted, onUnmounted, watch, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import TerminalHeader from '../components/TerminalHeader.vue'
+import GlassNavbar from '../components/GlassNavbar.vue'
 import Footer from '../components/Footer.vue'
 import OsIcon from '../components/OsIcon.vue'
 import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
 import { fetchServerDetail, fetchAllHistory, fetchConfig, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
 import { isAdminLoggedIn } from '../utils/http'
+import { reloadForTurnstile } from '../utils/turnstile'
 import { getTrafficUsageBytes } from '../composables/useServerCardData'
-import { getPublicAssetUrl } from '../utils/config.js'
+import { LONG_TERM_YEARS } from '../utils/finance.js'
+import { getPublicAssetUrl, hasMultipleApiBases, hasConfiguredApiBase } from '../utils/config.js'
+import { ADMIN_ENTRY_URL } from '../router/adminEntryUrl.js'
 import { Chart, LineController, LineElement, PointElement, CategoryScale, LinearScale, Filler, Tooltip, Legend } from 'chart.js'
-Chart.register(LineController, LineElement, PointElement, CategoryScale, LinearScale, Filler, Tooltip, Legend)
-import { t, useTranslation } from '../utils/i18n'
-import { CHART, HISTORY } from '../utils/constants'
+import { t, useTranslation, currentLang } from '../utils/i18n'
+import { CHART, HISTORY, PING } from '../utils/constants'
 import { formatDateTime, normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js'
 import useTheme from '../composables/useTheme'
+import { PING_LINE_DEFS, computeLatencySummary, parseProbeMetric } from '../utils/latencyStats.js'
 import { isDisabledProbeMetric } from '../utils/server.js'
 import { resolvePlaybackCursor } from '../utils/playback.js'
-import { applyMikusThemeOptions } from '../utils/themeOptions.js'
+import { normalizeThemeOptions } from '../utils/themeOptions.js'
+
+Chart.register(LineController, LineElement, PointElement, CategoryScale, LinearScale, Filler, Tooltip, Legend)
 
 const route = useRoute()
 const router = useRouter()
 const appConfig = inject('appConfig', null)
 
-let serverId = route.params.id
-if (!serverId) {
-  const urlParams = new URLSearchParams(window.location.search)
-  serverId = urlParams.get('id')
+const serverId = route.params.id || new URLSearchParams(window.location.search).get('id')
+const apiIndex = ref(Number.parseInt(route.query.apiIndex, 10) || 0)
+
+const getInjectedRuntimeConfig = () => {
+  if (!appConfig) return null
+  if (Array.isArray(appConfig.site_configs) && appConfig.site_configs[apiIndex.value]) {
+    return appConfig.site_configs[apiIndex.value]
+  }
+  return apiIndex.value === 0 ? appConfig : null
 }
 
-if (!serverId) {
-  router.push('/')
-}
-
-const apiIndex = ref(0)
-const indexParam = route.query.apiIndex
-if (indexParam !== undefined && indexParam !== null && !isNaN(parseInt(indexParam))) {
-  apiIndex.value = parseInt(indexParam)
-}
+const themeOptions = ref(normalizeThemeOptions(getInjectedRuntimeConfig()?.theme_options))
+const lineLabels = shallowRef(getInjectedRuntimeConfig() || {})
+const historyRows = shallowRef([])
+const summaryServer = shallowRef({})
+const historyPending = ref(false)
+const historyVerificationFailed = ref(false)
+const latencySectionRef = ref(null)
+const loginDialog = ref(null)
+const loadFailed = ref(false)
+let unmounted = false
 
 const server = ref({})
 const REALTIME_HISTORY_HOURS = 0.167
@@ -449,6 +376,36 @@ const frontendWsTimeoutMinutes = ref(0)
 const loading = ref(true)
 
 const trans = useTranslation()
+const isChinese = computed(() => currentLang.value.startsWith('zh'))
+const backLabel = computed(() => !trans.value.back || trans.value.back === 'cd ..' ? 'Back' : trans.value.back)
+const flagFailed = ref(false)
+const flagUrl = computed(() => {
+  const code = getFlagRegionCode(server.value.region)
+  return code && code !== 'xx' ? getPublicAssetUrl(`flags/${code}.svg`) : ''
+})
+watch(flagUrl, () => { flagFailed.value = false })
+const agentVersion = computed(() => {
+  const version = String(server.value.agent_version ?? '').trim().replace(/^(v\s*)+/i, '')
+  return version ? `v${version}` : ''
+})
+const tags = computed(() => [...new Set(String(server.value.tags ?? '').split(',').map(tag => tag.trim()).filter(Boolean))])
+const isReported = value => value != null && value !== ''
+const hasMonthlyTraffic = computed(() => isReported(server.value.net_rx_monthly) || isReported(server.value.net_tx_monthly))
+const formatMiB = value => formatBytes(value * 1024 ** 2)
+const formatLatencyMs = value => `${Math.round(value * 10) / 10}ms`
+
+const usageTone = value => value >= 85 ? 'detail-bad' : value >= 60 ? 'detail-warn' : 'detail-good'
+const latencyTone = value => value === null || value >= PING.WARNING_THRESHOLD
+  ? 'detail-bad' : value >= PING.GOOD_THRESHOLD ? 'detail-warn' : 'detail-good'
+const lossTone = value => value === null || value >= 5 ? 'detail-bad' : value > 0 ? 'detail-warn' : 'detail-good'
+const formatLoss = value => value === null ? trans.value.timeout || 'Timeout' : value.toFixed(1) + '%'
+
+watch(showLoginModal, show => {
+  const dialog = loginDialog.value
+  if (!dialog) return
+  if (show && !dialog.open) dialog.showModal()
+  else if (!show && dialog.open) dialog.close()
+})
 
 const ChartExpandButton = {
   props: {
@@ -460,7 +417,7 @@ const ChartExpandButton = {
 
     return () => h('button', {
       type: 'button',
-      class: ['chart-expand-btn', { active: props.expanded }],
+      class: 'detail-expand-button',
       title: getLabel(),
       'aria-label': getLabel(),
       'aria-pressed': props.expanded ? 'true' : 'false',
@@ -491,17 +448,11 @@ const ChartExpandButton = {
   }
 }
 
-const PING_FIELD_DEFS = [
-  { field: 'ping_ct', lossField: 'loss_ct', className: 'ping-ct', datasetIndex: 0 },
-  { field: 'ping_cu', lossField: 'loss_cu', className: 'ping-cu', datasetIndex: 1 },
-  { field: 'ping_cm', lossField: 'loss_cm', className: 'ping-cm', datasetIndex: 2 },
-  { field: 'ping_bd', lossField: 'loss_bd', className: 'ping-bd', datasetIndex: 3 },
-  { field: 'ping_node_1', lossField: 'loss_node_1', className: 'ping-node-1', datasetIndex: 4 },
-  { field: 'ping_node_2', lossField: 'loss_node_2', className: 'ping-node-2', datasetIndex: 5 },
-  { field: 'ping_node_3', lossField: 'loss_node_3', className: 'ping-node-3', datasetIndex: 6 },
-  { field: 'ping_node_4', lossField: 'loss_node_4', className: 'ping-node-4', datasetIndex: 7 }
-]
-const pingLabel = (key) => String(appConfig?.[key.startsWith('node_') ? `${key}_name` : `custom_${key}_name`] || (key === 'bd' ? 'BGP' : trans.value[`custom${key.toUpperCase().charAt(0)}${key.slice(1)}`]) || key.toUpperCase())
+const latencySummary = computed(() => computeLatencySummary(historyRows.value, summaryServer.value, lineLabels.value))
+const hasPingData = computed(() => latencySummary.value.hasPingData)
+const hasLossData = computed(() => latencySummary.value.hasLossData)
+const pingLines = computed(() => latencySummary.value.lines.filter(line => line.hasPingSamples || line.timeoutCount > 0))
+const lossLines = computed(() => latencySummary.value.lines.filter(line => line.hasLossSamples || line.lossTimeoutCount > 0))
 
 const DISK_IO_FIELDS = ['read_bps', 'write_bps', 'read_iops', 'write_iops', 'await_ms', 'util']
 const EMPTY_DISK_IO = Object.freeze(Object.fromEntries(DISK_IO_FIELDS.map(field => [field, 0])))
@@ -550,21 +501,21 @@ const formatDiskIoAxisTick = (value) => {
   return number.toFixed(1)
 }
 
-const timeOptions = computed(() => {
-  return [
-    { hours: REALTIME_HISTORY_HOURS, label: '10m' },
-    { hours: 0.5, label: '30m' },
-    { hours: 1, label: '1h' },
-    { hours: 6, label: '6h' },
-    { hours: 12, label: '12h' },
-    { hours: 24, label: '24h' },
-    { hours: 48, label: '2d' },
-    { hours: 96, label: '4d' },
-    { hours: 168, label: '7d' },
-  ]
-})
+const timeOptions = [
+  { hours: REALTIME_HISTORY_HOURS, label: '10m' },
+  { hours: 0.5, label: '30m' },
+  { hours: 1, label: '1h' },
+  { hours: 6, label: '6h' },
+  { hours: 12, label: '12h' },
+  { hours: 24, label: '24h' },
+  { hours: 48, label: '2d' },
+  { hours: 96, label: '4d' },
+  { hours: 168, label: '7d' }
+]
 
-const isOnline = computed(() => isServerOnline(server.value))
+const now = ref(Date.now())
+let clockTimer
+const isOnline = computed(() => isServerOnline(server.value, now.value))
 
 const cpuPercent = computed(() => (parseFloat(server.value.cpu) || 0).toFixed(1))
 
@@ -640,34 +591,27 @@ const gpuPowerText = computed(() => {
   }).join(' / ')
 })
 
-const ramPercent = computed(() => {
-  if (server.value.ram_total > 0) {
-    return ((server.value.ram_used / server.value.ram_total) * 100).toFixed(2)
-  }
-  return '0.00'
-})
-const diskPercent = computed(() => {
-  if (server.value.disk_total > 0) {
-    return ((server.value.disk_used / server.value.disk_total) * 100).toFixed(2)
-  }
-  return '0.00'
-})
+const percentAccessor = (usedField, totalField) => row => {
+  const total = Number.parseFloat(row[totalField])
+  const used = Number.parseFloat(row[usedField])
+  return total > 0 && Number.isFinite(used) ? used / total * 100 : 0
+}
+const ramUsage = percentAccessor('ram_used', 'ram_total')
+const diskUsage = percentAccessor('disk_used', 'disk_total')
+const ramPercent = computed(() => ramUsage(server.value).toFixed(2))
+const diskPercent = computed(() => diskUsage(server.value).toFixed(2))
 const diskIo = computed(() => hasValidDiskIoPayload(server.value) ? normalizeDiskIo(server.value) : EMPTY_DISK_IO)
 const hasGpuData = computed(() => gpuInfoList.value.length > 0)
 
-const isExpired = computed(() => {
-  if (!server.value.expire_date) return false
-  const expTime = new Date(server.value.expire_date).getTime()
-  return isNaN(expTime) ? false : expTime < Date.now()
-})
-
-const expireDaysText = computed(() => {
-  if (!server.value.expire_date) return ''
-  const expTime = new Date(server.value.expire_date).getTime()
-  if (isNaN(expTime)) return ''
-  const diff = expTime - Date.now()
-  const days = Math.ceil(diff / (1000 * 3600 * 24))
-  return days > 0 ? `${days}${days === 1 ? trans.value.day : trans.value.days}` : trans.value.expired
+const expiry = computed(() => {
+  const date = server.value.expire_date
+  const days = Math.ceil((new Date(date).getTime() - now.value) / 86400000)
+  if (!date || !Number.isFinite(days) || days > LONG_TERM_YEARS * 365) {
+    return { text: trans.value.longTerm || 'Long-term' }
+  }
+  if (days <= 0) return { text: trans.value.expired || 'Expired', tone: 'detail-bad' }
+  const pattern = trans.value.expireInDays || (isChinese.value ? '{days} 天' : days === 1 ? '{days} day' : '{days} days')
+  return { text: pattern.replace('{days}', String(days)), tone: days <= 7 ? 'detail-warn' : '' }
 })
 
 const cpuChartRef = ref(null)
@@ -690,24 +634,6 @@ const hasDiskIoData = ref(false)
 const charts = {}
 const chartsReady = ref(false)
 const expandedCharts = ref({})
-const lossHistoryFields = ref({})
-const avgPingCt = ref(null)
-const avgPingCu = ref(null)
-const avgPingCm = ref(null)
-const avgPingBd = ref(null)
-const avgPingNode1 = ref(null)
-const avgPingNode2 = ref(null)
-const avgPingNode3 = ref(null)
-const avgPingNode4 = ref(null)
-const avgLossCt = ref(null)
-const avgLossCu = ref(null)
-const avgLossCm = ref(null)
-const avgLossBd = ref(null)
-const avgLossNode1 = ref(null)
-const avgLossNode2 = ref(null)
-const avgLossNode3 = ref(null)
-const avgLossNode4 = ref(null)
-let isInitializingCharts = false
 let databaseUpgradeAlertShown = false
 let lastReportChartUpdateTime = 0
 
@@ -732,65 +658,26 @@ const toggleChartExpanded = (key) => {
   resizeChartAfterLayout(key)
 }
 
-const showDiskIoChart = () => {
-  if (hasDiskIoData.value) return
-  hasDiskIoData.value = true
-  nextTick(() => {
-    if (!charts.diskIo) return
-    if (typeof charts.diskIo.resize === 'function') charts.diskIo.resize()
-    charts.diskIo.update('none')
-  })
-}
-
 const markDiskIoDataAvailable = (source) => {
   const hasReadableData = hasValidDiskIoPayload(source)
-  if (hasReadableData) showDiskIoChart()
+  if (hasReadableData) hasDiskIoData.value = true
   return hasReadableData
 }
 
-const avgPingRefs = {
-  ping_ct: avgPingCt,
-  ping_cu: avgPingCu,
-  ping_cm: avgPingCm,
-  ping_bd: avgPingBd,
-  ping_node_1: avgPingNode1,
-  ping_node_2: avgPingNode2,
-  ping_node_3: avgPingNode3,
-  ping_node_4: avgPingNode4
+for (const [key, visible] of Object.entries({
+  ping: hasPingData, loss: hasLossData, diskIo: hasDiskIoData, gpu: hasGpuData,
+  gpuMem: hasGpuMemData, gpuClock: hasGpuClockData, gpuPower: hasGpuPowerData
+})) {
+  watch(visible, show => {
+    if (show) resizeChartAfterLayout(key)
+  })
 }
 
-const avgLossRefs = {
-  loss_ct: avgLossCt,
-  loss_cu: avgLossCu,
-  loss_cm: avgLossCm,
-  loss_bd: avgLossBd,
-  loss_node_1: avgLossNode1,
-  loss_node_2: avgLossNode2,
-  loss_node_3: avgLossNode3,
-  loss_node_4: avgLossNode4
-}
-
-const visiblePingFields = computed(() => PING_FIELD_DEFS.filter(item => {
-  const value = server.value[item.field]
-  return value !== undefined && !isDisabledProbeMetric(value)
-}))
-const hasPingData = computed(() => visiblePingFields.value.length > 0)
-const visiblePingStats = computed(() => visiblePingFields.value.map(item => ({
-  ...item,
-  label: pingLabel(item.field.replace('ping_', '')),
-  value: avgPingRefs[item.field].value
-})))
-const visibleLossFields = computed(() => PING_FIELD_DEFS.filter(item => (
-  server.value[item.field] !== undefined &&
-  !isDisabledProbeMetric(server.value[item.field]) &&
-  (lossHistoryFields.value[item.lossField] || isLossValid(server.value[item.lossField]))
-)))
-const visibleLossStats = computed(() => visibleLossFields.value.map(item => ({
-  ...item,
-  field: item.lossField,
-  label: pingLabel(item.field.replace('ping_', '')),
-  value: avgLossRefs[item.lossField].value
-})).filter(item => item.value !== null))
+watch([() => route.query.focus, historyLoaded, hasPingData], async ([focus, loaded, visible]) => {
+  if (focus !== 'latency' || !loaded || !visible) return
+  await nextTick()
+  latencySectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+})
 
 const trafficUsageBytes = computed(() => getTrafficUsageBytes(server.value))
 
@@ -811,44 +698,22 @@ const parseLoadAvg = (loadAvgStr) => {
   return [load1, load5, load15]
 }
 
-const isLossValid = (value) => !isDisabledProbeMetric(value) && value !== null && value !== undefined && value !== '' && !Number.isNaN(parseFloat(value))
-const formatLoss = (value) => isLossValid(value) ? `${Math.max(0, Math.min(100, parseFloat(value))).toFixed(0)}%` : ''
-const hasLossData = computed(() => visibleLossFields.value.length > 0)
-const formatPing = (value) => (value === null || value === undefined || value === '' || value === 'null') ? 'Timeout' : `${value}ms`
-
-const parseBootTimeToMs = (bootTime) => {
-  if (!bootTime) return null
-  
-  if (typeof bootTime === 'string' && !/^\d+$/.test(bootTime)) {
-    const date = new Date(bootTime)
-    if (isNaN(date.getTime())) return null
-    return date.getTime()
-  } else {
-    let timestamp = parseInt(bootTime)
-    if (isNaN(timestamp)) return null
-    if (timestamp < 1000000000000) {
-      timestamp *= 1000
-    }
-    return timestamp
-  }
-}
-
 const formatUptime = (bootTime) => {
-  const bootTimeMs = parseBootTimeToMs(bootTime)
+  const bootTimeMs = normalizeMetricTimestamp(bootTime)
   if (!bootTimeMs) return 'N/A'
-  
-  const diffMs = Date.now() - bootTimeMs
-  
+
+  const diffMs = now.value - bootTimeMs
+
   if (diffMs < 0) return 'N/A'
-  
+
   const seconds = Math.floor(diffMs / 1000)
   const days = Math.floor(seconds / 86400)
   const hours = Math.floor((seconds % 86400) / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
-  
+
   const hoursStr = String(hours).padStart(2, '0')
   const minutesStr = String(minutes).padStart(2, '0')
-  
+
   if (days > 0) {
     return `${days}${days === 1 ? trans.value.day : trans.value.days}, ${hoursStr}:${minutesStr}`
   } else {
@@ -857,7 +722,7 @@ const formatUptime = (bootTime) => {
 }
 
 const formatTimestamp = (bootTime) => {
-  const bootTimeMs = parseBootTimeToMs(bootTime)
+  const bootTimeMs = normalizeMetricTimestamp(bootTime)
   if (!bootTimeMs) return 'N/A'
   return formatDateTime(bootTimeMs)
 }
@@ -909,14 +774,31 @@ const syncChartLabels = (chart) => {
   chart.data.labels = labels
 }
 
-const ds = (label, color, opts = {}) => ({
-  label, data: [], borderColor: color,
-  backgroundColor: opts.fill ? hexToRgba(color, 0.05) : 'transparent',
-  fill: !!opts.fill, tension: opts.tension ?? 0.4, borderWidth: 1.5,
+const CHART_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif'
+const SERIES_COLORS = {
+  teal: ['#34d3b1', '#068673'], gold: ['#fbbf66', '#b96b08'],
+  blue: ['#65aaff', '#2563eb'], purple: ['#ba9cff', '#8050cc'],
+  coral: ['#ff858b', '#dc454c'], cyan: ['#52d5ed', '#087f9f'],
+  lime: ['#a4db77', '#56841b'], pink: ['#f390c6', '#bf3982']
+}
+const lineColors = Object.keys(SERIES_COLORS)
+const isLightBodyTheme = () => document.body.classList.contains('light')
+const colorDataset = (dataset) => {
+  const color = SERIES_COLORS[dataset.seriesColor][isLightBodyTheme() ? 1 : 0]
+  dataset.borderColor = color
+  dataset.pointBackgroundColor = color
+  dataset.backgroundColor = dataset.fill ? hexToRgba(color, 0.14) : 'transparent'
+  return dataset
+}
+
+const ds = (label, seriesColor, opts = {}) => colorDataset({
+  label, data: [], seriesColor, fill: false, tension: 0.3, borderWidth: 2,
   pointRadius: 0, hoverRadius: 5, spanGaps: false, ...opts
 })
 
-const GPU_COLORS = ['#ff7b72', '#79c0ff', '#d2a8ff', '#7ee787', '#ffa657', '#ff7b72', '#56d4dd', '#e3b341']
+const probeDatasets = () => PING_LINE_DEFS.map(def => ds(def.defaultLabel, lineColors[def.datasetIndex], {
+  pointRadius: context => context.dataset.data.length === 1 ? 3 : 0
+}))
 
 const GPU_DETAIL_CHART_KEYS = ['gpu', 'gpuMem', 'gpuClock', 'gpuPower']
 
@@ -929,29 +811,29 @@ const GPU_CHART_FIELD = {
 
 const gpuFieldAccessor = (gpuId, chartKey) => (d) => {
   const list = parseGpuInfo(d.gpu_info)
-  const found = list.find(g => String(g.id) === String(gpuId))
+  const found = list.find((g, index) => String(g.id ?? index) === String(gpuId))
   if (!found) return null
   return gpuDetailValue(found, GPU_CHART_FIELD[chartKey])
 }
 
 const CHART_DEFS = [
-  { key: 'cpu', ref: () => cpuChartRef.value, datasets: [ds('CPU', '#00d4aa', { fill: true })], unit: '%' },
+  { key: 'cpu', ref: () => cpuChartRef.value, datasets: [ds('CPU', 'teal', { fill: true })], unit: '%' },
   { key: 'gpu', ref: () => gpuChartRef.value, datasets: [], unit: '%', legend: true },
   { key: 'gpuMem', ref: () => gpuMemChartRef.value, datasets: [], legend: true, tickFormat: (v) => formatBytes(v * 1024 * 1024) },
   { key: 'gpuClock', ref: () => gpuClockChartRef.value, datasets: [], unit: ' MHz', legend: true },
   { key: 'gpuPower', ref: () => gpuPowerChartRef.value, datasets: [], unit: ' W', legend: true },
-  { key: 'ram', ref: () => ramChartRef.value, datasets: [ds('Memory', '#b392f0', { fill: true }), ds('Swap', '#ffb870', { fill: true })], unit: '%', legend: true },
-  { key: 'disk', ref: () => diskChartRef.value, datasets: [ds('Disk', '#39d2c0', { fill: true })], unit: '%' },
+  { key: 'ram', ref: () => ramChartRef.value, datasets: [ds('Memory', 'purple', { fill: true }), ds(trans.value.swapLabel || trans.value.swap || 'Swap', 'gold', { fill: true })], unit: '%', legend: true },
+  { key: 'disk', ref: () => diskChartRef.value, datasets: [ds('Disk', 'cyan', { fill: true })], unit: '%' },
   {
     key: 'diskIo',
     ref: () => diskIoChartRef.value,
     datasets: [
-      ds('Read', '#00d4aa', { fill: true, yAxisID: 'y', formatValue: (v) => formatBytes(v) + '/s' }),
-      ds('Write', '#ffb870', { fill: true, yAxisID: 'y', formatValue: (v) => formatBytes(v) + '/s' }),
-      ds('Read IOPS', '#4da6ff', { yAxisID: 'y1', borderDash: [5, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ops/s` }),
-      ds('Write IOPS', '#b392f0', { yAxisID: 'y1', borderDash: [5, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ops/s` }),
-      ds('await', '#f778ba', { yAxisID: 'y1', borderDash: [2, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ms` }),
-      ds('util', '#ff7b72', { yAxisID: 'y1', borderDash: [8, 4], formatValue: (v) => `${formatDiskIoNumber(v)}%` })
+      ds('Read', 'teal', { fill: true, yAxisID: 'y', formatValue: (v) => formatBytes(v) + '/s' }),
+      ds('Write', 'gold', { fill: true, yAxisID: 'y', formatValue: (v) => formatBytes(v) + '/s' }),
+      ds('Read IOPS', 'blue', { yAxisID: 'y1', borderDash: [5, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ops/s` }),
+      ds('Write IOPS', 'purple', { yAxisID: 'y1', borderDash: [5, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ops/s` }),
+      ds('await', 'pink', { yAxisID: 'y1', borderDash: [2, 4], formatValue: (v) => `${formatDiskIoNumber(v)} ms` }),
+      ds('util', 'coral', { yAxisID: 'y1', borderDash: [8, 4], formatValue: (v) => `${formatDiskIoNumber(v)}%` })
     ],
     legend: true,
     tickFormat: (v) => formatBytes(v),
@@ -962,109 +844,105 @@ const CHART_DEFS = [
         grid: { color: chartTheme.grid, drawBorder: false, drawOnChartArea: false, tickLength: 0 },
         ticks: {
           color: chartTheme.axis,
-          font: { size: 9, family: "'JetBrains Mono', monospace" },
+          font: { size: 11, family: CHART_FONT },
           padding: 8,
           callback: formatDiskIoAxisTick
         }
       }
     })
   },
-  { key: 'proc', ref: () => procChartRef.value, datasets: [ds('Processes', '#f778ba', { fill: true })] },
-  { key: 'net', ref: () => netChartRef.value, datasets: [ds('Download', '#00d4aa', { fill: true }), ds('Upload', '#4da6ff', { fill: true })], legend: true, formatValue: (v) => formatBytes(v) + '/s', tickFormat: (v) => formatBytes(v) },
-  { key: 'conn', ref: () => connChartRef.value, datasets: [ds('TCP', '#b392f0'), ds('UDP', '#f778ba')], legend: true },
-  { key: 'ping', ref: () => pingChartRef.value, datasets: ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'].map((key, i) => ds(pingLabel(key), ['#00d4aa', '#ffb870', '#4da6ff', '#b392f0', '#ff7b72', '#79c0ff', '#7ee787', '#ffa657'][i], { tension: 0.3 })), unit: ' ms', legend: true },
-  { key: 'loss', ref: () => lossChartRef.value, datasets: ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'].map((key, i) => ds(pingLabel(key), ['#00d4aa', '#ffb870', '#4da6ff', '#b392f0', '#ff7b72', '#79c0ff', '#7ee787', '#ffa657'][i], { tension: 0.3 })), unit: '%', legend: true },
-  { key: 'load', ref: () => loadChartRef.value, datasets: [ds(trans.value.load1m || '1 Min', '#00d4aa', { tension: 0.3 }), ds(trans.value.load5m || '5 Min', '#ffb870', { tension: 0.3 }), ds(trans.value.load15m || '15 Min', '#4da6ff', { tension: 0.3 })], legend: true }
+  { key: 'proc', ref: () => procChartRef.value, datasets: [ds('Processes', 'pink', { fill: true })] },
+  { key: 'net', ref: () => netChartRef.value, datasets: [ds('Download', 'teal', { fill: true }), ds('Upload', 'blue', { fill: true })], legend: true, formatValue: (v) => formatBytes(v) + '/s', tickFormat: (v) => formatBytes(v) },
+  { key: 'conn', ref: () => connChartRef.value, datasets: [ds('TCP', 'purple'), ds('UDP', 'pink')], legend: true },
+  { key: 'ping', ref: () => pingChartRef.value, datasets: probeDatasets(), unit: ' ms', legend: true },
+  { key: 'loss', ref: () => lossChartRef.value, datasets: probeDatasets(), unit: '%', legend: true },
+  { key: 'load', ref: () => loadChartRef.value, datasets: [ds(trans.value.load1m || '1 Min', 'teal', { tension: 0.3 }), ds(trans.value.load5m || '5 Min', 'gold', { tension: 0.3 }), ds(trans.value.load15m || '15 Min', 'blue', { tension: 0.3 })], legend: true }
 ]
 
 const syncProbeChartVisibility = (skipUpdate = false) => {
-  for (const chartKey of ['ping', 'loss']) {
-    const chart = charts[chartKey]
+  for (const [key, lines] of [['ping', pingLines.value], ['loss', lossLines.value]]) {
+    const chart = charts[key]
     if (!chart) continue
-
-    for (const item of PING_FIELD_DEFS) {
-      const dataset = chart.data.datasets[item.datasetIndex]
-      if (!dataset) continue
-      const value = server.value[item.field]
-      const disabled = isDisabledProbeMetric(value)
-      // 与 WSS 保持一致：字段不存在(undefined)或为 false 时不显示；
-      // null 表示超时，仍需保留在图表中，不能当作“无数据”隐藏。
-      const noReport = value === undefined
-      dataset.disabledProbe = disabled
-      dataset.noDataProbe = noReport
-      // Only force hide if disabled by config; otherwise preserve user's legend toggle
-      if (disabled || noReport) {
-        dataset.hidden = true
-        if (typeof chart.setDatasetVisibility === 'function') {
-          chart.setDatasetVisibility(item.datasetIndex, false)
-        }
+    let changed = false
+    for (const def of PING_LINE_DEFS) {
+      const dataset = chart.data.datasets[def.datasetIndex]
+      const line = lines.find(item => item.key === def.key)
+      if (line && dataset.label !== line.label) {
+        dataset.label = line.label
+        changed = true
+      }
+      // 仅在线路可用性变化时重置显隐，保留用户通过图例切换的状态。
+      if (dataset.noDataProbe !== !line) {
+        dataset.noDataProbe = !line
+        chart.setDatasetVisibility(def.datasetIndex, !!line)
+        changed = true
       }
     }
-    if (!skipUpdate) chart.update('none')
+    if (changed && !skipUpdate) chart.update('none')
   }
 }
+
+watch(latencySummary, () => syncProbeChartVisibility())
 
 let lastGpuSignature = ''
 
 const rebuildGpuChartDatasets = (skipUpdate = false) => {
   const list = gpuInfoList.value
-  const signature = list.map(g => String(g.id ?? '')).join(',')
+  const signature = JSON.stringify(list.map((g, i) => [g.id ?? i, g.name]))
   if (signature === lastGpuSignature) return
   lastGpuSignature = signature
 
   for (const chartKey of GPU_DETAIL_CHART_KEYS) {
     const chart = charts[chartKey]
     if (!chart) continue
-    let newDatasets = list.map((g, i) => {
+    const newDatasets = list.map((g, i) => {
       const opts = chartKey === 'gpuMem'
         ? { fill: true, formatValue: (v) => formatBytes(v * 1024 * 1024) }
         : { fill: true }
-      const dataset = ds(g.name || `GPU ${i}`, GPU_COLORS[i % GPU_COLORS.length], opts)
+      const dataset = ds(g.name || `GPU ${i}`, lineColors[i % lineColors.length], opts)
       dataset.gpuId = String(g.id ?? i)
+      dataset.data = chart.data.datasets.find(item => item.gpuId === dataset.gpuId)?.data || []
       return dataset
     })
-    if (newDatasets.length === 0) {
-      newDatasets.push(ds('GPU', '#ff7b72', { fill: true }))
-    }
     chart.data.datasets = newDatasets
     if (!skipUpdate) chart.update('none')
   }
 }
 
-const getCssVar = (name, fallback) => {
-  if (typeof window === 'undefined') return fallback
-  const value = window.getComputedStyle(document.body).getPropertyValue(name).trim()
-  return value || fallback
-}
-
-const isLightBodyTheme = () => typeof document !== 'undefined' && document.body.classList.contains('light')
-
-const getChartThemeColors = () => ({
-  axis: getCssVar('--text-muted', isLightBodyTheme() ? 'rgba(10, 14, 20, 0.8)' : 'rgba(211, 218, 227, 0.8)'),
-  grid: getCssVar('--border-color', 'rgba(30, 42, 58, 0.5)'),
-  tooltipBg: getCssVar('--bg-primary', 'rgba(10, 14, 20, 0.95)'),
-  tooltipTitle: getCssVar('--accent-green', '#00d4aa'),
-  tooltipBody: getCssVar('--text-primary', '#d3dae3'),
-  tooltipBorder: getCssVar('--border-color', '#1e2a3a')
+watch(gpuInfoList, () => {
+  if (chartsReady.value) rebuildGpuChartDatasets()
 })
+
+const getChartThemeColors = () => {
+  const light = isLightBodyTheme()
+  const style = window.getComputedStyle(document.body)
+  const color = (key, fallback) => style.getPropertyValue(key).trim() || fallback
+  const text = color('--text-primary', light ? '#152539' : '#f0f5ff')
+  return {
+    axis: color('--text-secondary', light ? '#50627a' : '#b7c6db'),
+    grid: light ? 'rgba(42, 68, 108, 0.10)' : 'rgba(183, 205, 240, 0.10)',
+    tooltip: {
+      backgroundColor: light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(17, 26, 43, 0.95)',
+      titleColor: color('--accent-primary', color('--accent-green', text)),
+      bodyColor: text,
+      borderColor: color('--glass-border', light ? 'rgba(59, 79, 110, 0.16)' : 'rgba(200, 219, 255, 0.20)')
+    }
+  }
+}
 
 const initCharts = () => {
   safeDestroyCharts()
 
   const chartTheme = getChartThemeColors()
 
-  Chart.defaults.font.family = "'JetBrains Mono', 'Courier New', monospace"
-  Chart.defaults.font.size = 10
+  Chart.defaults.font.family = CHART_FONT
+  Chart.defaults.font.size = 11
   Chart.defaults.color = chartTheme.axis
-  Chart.defaults.plugins.tooltip.backgroundColor = chartTheme.tooltipBg
-  Chart.defaults.plugins.tooltip.titleColor = chartTheme.tooltipTitle
-  Chart.defaults.plugins.tooltip.bodyColor = chartTheme.tooltipBody
-  Chart.defaults.plugins.tooltip.borderColor = chartTheme.tooltipBorder
-  Chart.defaults.plugins.tooltip.borderWidth = 1
-  Chart.defaults.plugins.tooltip.titleFont = { size: 12, weight: 'bold', family: "'JetBrains Mono', monospace" }
-  Chart.defaults.plugins.tooltip.bodyFont = { size: 11, family: "'JetBrains Mono', monospace" }
-  Chart.defaults.plugins.tooltip.padding = 12
-  Chart.defaults.plugins.tooltip.cornerRadius = 2
+  Object.assign(Chart.defaults.plugins.tooltip, chartTheme.tooltip, {
+    borderWidth: 1, cornerRadius: 12, padding: 12,
+    titleFont: { size: 12, weight: 600, family: CHART_FONT },
+    bodyFont: { size: 12, family: CHART_FONT }
+  })
 
   const createChartOptions = (unit = '', showLegend = false, formatCallback = null, tickFormat = null, extraScales = null) => {
     const resolvedExtraScales = typeof extraScales === 'function'
@@ -1083,22 +961,23 @@ const initCharts = () => {
           labels: {
             boxWidth: 10,
             padding: 12,
-            font: { size: 10, family: "'JetBrains Mono', monospace" },
+            font: { size: 11, family: CHART_FONT },
             usePointStyle: true,
             color: chartTheme.axis,
             filter: (legendItem, chartData) => {
               const dataset = chartData.datasets[legendItem.datasetIndex]
-              return !dataset?.disabledProbe && !dataset?.noDataProbe
+              return !dataset?.noDataProbe
             }
           }
         },
         tooltip: {
+          ...chartTheme.tooltip,
           callbacks: {
             title: function(items) {
               if (items.length > 0 && items[0].raw) {
                 const label = items[0].raw.x ?? items[0].chart?.data?.labels?.[items[0].dataIndex]
                 const date = new Date(Number(label))
-                return '> ' + date.toLocaleString(undefined, {
+                return date.toLocaleString(undefined, {
                   year: 'numeric',
                   month: '2-digit',
                   day: '2-digit',
@@ -1116,7 +995,7 @@ const initCharts = () => {
               const value = context.parsed.y
               const datasetFormatter = context.dataset.formatValue
               if (value === null || value === undefined) {
-                label += trans.value.timeout
+                label += trans.value.timeout || 'Timeout'
               } else if (typeof datasetFormatter === 'function') {
                 label += datasetFormatter(value)
               } else if (formatCallback) {
@@ -1125,7 +1004,7 @@ const initCharts = () => {
                 label += typeof value === 'number' ? value.toFixed(2) : value
                 label += unit
               }
-              return '$ ' + label
+              return label
             }
           }
         }
@@ -1137,13 +1016,13 @@ const initCharts = () => {
             display: false,
             text: '',
             color: chartTheme.axis,
-            font: { size: 10, family: "'JetBrains Mono', monospace" }
+            font: { size: 11, family: CHART_FONT }
           },
           ticks: {
             maxTicksLimit: CHART.MAX_TICKS,
             autoSkipPadding: 16,
             color: chartTheme.axis,
-            font: { size: 9, family: "'JetBrains Mono', monospace" },
+            font: { size: 11, family: CHART_FONT },
             maxRotation: 0,
             padding: 8,
             callback: function(value) {
@@ -1157,7 +1036,7 @@ const initCharts = () => {
           grid: { color: chartTheme.grid, drawBorder: false, tickLength: 0 },
           ticks: {
             color: chartTheme.axis,
-            font: { size: 9, family: "'JetBrains Mono', monospace" },
+            font: { size: 11, family: CHART_FONT },
             padding: 8,
             callback: tickFormat || function(value) { return value + unit; }
           }
@@ -1166,7 +1045,7 @@ const initCharts = () => {
       },
       elements: {
         point: { radius: 0, hoverRadius: 5, hitRadius: 10, borderWidth: 0, hoverBorderWidth: 2, hoverBorderColor: '#fff' },
-        line: { tension: 0.4, borderWidth: 1.5, fill: false, spanGaps: false }
+        line: { tension: 0.3, borderWidth: 2, fill: false, spanGaps: false }
       }
     }
   }
@@ -1176,7 +1055,7 @@ const initCharts = () => {
     if (!ref) continue
     charts[def.key] = new Chart(ref.getContext('2d'), {
       type: 'line',
-      data: { labels: [], datasets: def.datasets.map(d => ({ ...d })) },
+      data: { labels: [], datasets: def.datasets.map(d => colorDataset({ ...d, data: [] })) },
       options: createChartOptions(def.unit || '', def.legend, def.formatValue, def.tickFormat, def.extraScales)
     })
   }
@@ -1186,17 +1065,15 @@ const initCharts = () => {
 }
 
 const updateChartsTheme = () => {
+  if (unmounted) return
   const chartTheme = getChartThemeColors()
-
   Chart.defaults.color = chartTheme.axis
-  Chart.defaults.plugins.tooltip.backgroundColor = chartTheme.tooltipBg
-  Chart.defaults.plugins.tooltip.titleColor = chartTheme.tooltipTitle
-  Chart.defaults.plugins.tooltip.bodyColor = chartTheme.tooltipBody
-  Chart.defaults.plugins.tooltip.borderColor = chartTheme.tooltipBorder
+  Object.assign(Chart.defaults.plugins.tooltip, chartTheme.tooltip)
 
   Object.values(charts).forEach(chart => {
     if (!chart) return
-
+    chart.data.datasets.forEach(colorDataset)
+    Object.assign(chart.options.plugins.tooltip, chartTheme.tooltip)
     if (chart.options.plugins.legend.labels) {
       chart.options.plugins.legend.labels.color = chartTheme.axis
     }
@@ -1219,6 +1096,11 @@ const updateChartsTheme = () => {
 
 const { onThemeChange } = useTheme()
 onThemeChange(updateChartsTheme)
+
+const handleThemeOptionsChanged = (event) => {
+  themeOptions.value = normalizeThemeOptions(event.detail)
+  requestAnimationFrame(updateChartsTheme)
+}
 
 // ≤1h: gap超过5分钟断线; >1h: 按 long_history_points 计算采样间隔，允许点落在桶内不同位置造成的正常漂移
 const getHistoryGapBreakMs = (hours = currentHours.value) => {
@@ -1243,7 +1125,7 @@ const shouldBreakGap = (prevPoint, nextPoint) => {
 
 const applyGapBreak = (data) => {
   if (!data || data.length < 2) return data
-  
+
   const result = []
   for (let i = 0; i < data.length; i++) {
     result.push(data[i])
@@ -1261,14 +1143,7 @@ const applyGapBreak = (data) => {
 
 const appendPointWithGapBreak = (data, point) => {
   if (!Array.isArray(data)) return [point]
-  let lastPoint = null
-  for (let i = data.length - 1; i >= 0; i--) {
-    const item = data[i]
-    if (item && item.y !== null && item.y !== undefined) {
-      lastPoint = item
-      break
-    }
-  }
+  const lastPoint = data.at(-1)
   if (lastPoint && shouldBreakGap(lastPoint, point)) {
     const lastTime = getChartTimestamp(lastPoint)
     const pointTime = getChartTimestamp(point)
@@ -1278,208 +1153,86 @@ const appendPointWithGapBreak = (data, point) => {
   return data
 }
 
-const getLastDatasetTimestamp = (data) => {
-  if (!Array.isArray(data)) return 0
-  for (let i = data.length - 1; i >= 0; i--) {
-    const x = getChartTimestamp(data[i])
-    if (Number.isFinite(x)) return x
-  }
-  return 0
+const fieldAccessor = field => row => {
+  const value = Number.parseFloat(row[field])
+  return Number.isFinite(value) ? value : null
 }
 
-const updateChartDataset = (chart, datasetIndex, dataPoints, yAccessor, skipUpdate = false) => {
-  if (!chart) return
+// 历史与实时上报共用取值规则，保留零值；缺测与超时在曲线上都产生断点。
+const chartAccessors = {
+  cpu: [fieldAccessor('cpu')],
+  ram: [ramUsage, percentAccessor('swap_used', 'swap_total')],
+  net: [fieldAccessor('net_in_speed'), fieldAccessor('net_out_speed')],
+  load: [0, 1, 2].map(i => row => parseLoadAvg(row.load_avg)[i]),
+  disk: [diskUsage],
+  diskIo: DISK_IO_FIELDS.map(diskIoAccessor),
+  proc: [fieldAccessor('processes')],
+  conn: [fieldAccessor('tcp_conn'), fieldAccessor('udp_conn')],
+  ping: PING_LINE_DEFS.map(def => row => parseProbeMetric(row[def.field])),
+  loss: PING_LINE_DEFS.map(def => row => parseProbeMetric(row[def.lossField]))
+}
 
-  const dataset = chart.data.datasets[datasetIndex]
-  if (!dataset) return
+const getChartAccessor = (key, dataset, index) => GPU_DETAIL_CHART_KEYS.includes(key)
+  ? gpuFieldAccessor(dataset.gpuId, key)
+  : chartAccessors[key][index]
 
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      return createChartPoint(new Date(d.timestamp).getTime(), yAccessor(d))
+const renderHistory = (rows) => {
+  lastReportChartUpdateTime = rows.at(-1)?.timestamp ?? 0
+  rebuildGpuChartDatasets(true)
+  const latest = normalizeMetricTimestamp(server.value.last_updated)
+  const probeRows = rows.length || !latest ? rows : [{ ...server.value, timestamp: latest }]
+  const sources = { ping: probeRows, loss: probeRows, diskIo: rows.filter(hasValidDiskIoPayload) }
+  hasDiskIoData.value = sources.diskIo.length > 0 || hasValidDiskIoPayload(server.value)
+
+  for (const [key, chart] of Object.entries(charts)) {
+    const source = sources[key] || rows
+    chart.data.datasets.forEach((dataset, index) => {
+      const read = getChartAccessor(key, dataset, index)
+      dataset.data = applyGapBreak(source.map(row => createChartPoint(row.timestamp, read(row) ?? null)))
     })
-
-    processedData.sort((a, b) => getChartTimestamp(a) - getChartTimestamp(b))
-    processedData = applyGapBreak(processedData)
   }
-
-  dataset.data = processedData
-  if (!skipUpdate) {
-    syncChartLabels(chart)
-    chart.update('none')
-  }
+  if (!sources.diskIo.length && hasDiskIoData.value && latest) appendDiskIoChart(server.value, latest)
+  syncProbeChartVisibility(true)
+  updateAllChartTimeUnits(currentHours.value)
 }
 
-const percentAccessor = (usedField, totalField) => (d) => {
-  const total = parseFloat(d[totalField]) || 0
-  return total === 0 ? 0 : (parseFloat(d[usedField]) / total) * 100
-}
-
-const fieldAccessor = (field, allowZero = false) => (d) => {
-  const val = parseFloat(d[field])
-  if (Number.isNaN(val)) return null
-  return allowZero ? val : (val > 0 ? val : null)
-}
-
-const updateLoadChart = (chart, dataPoints, skipUpdate = false) => {
-  if (!chart) return
-
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      const loadVal = d.load_avg || '0 0 0'
-      const loads = parseLoadAvg(loadVal)
-      return { 
-        x: new Date(d.timestamp).getTime(), 
-        load1: loads[0],
-        load5: loads[1],
-        load15: loads[2]
-      }
-    })
-
-    processedData.sort((a, b) => a.x - b.x)
-  }
-
-  const load1Data = processedData.map(d => createChartPoint(d.x, d.load1))
-  const load5Data = processedData.map(d => createChartPoint(d.x, d.load5))
-  const load15Data = processedData.map(d => createChartPoint(d.x, d.load15))
-  
-  chart.data.datasets[0].data = applyGapBreak(load1Data)
-  chart.data.datasets[1].data = applyGapBreak(load5Data)
-  chart.data.datasets[2].data = applyGapBreak(load15Data)
-  if (!skipUpdate) {
-    syncChartLabels(chart)
-    chart.update('none')
-  }
-}
-
-const clearDiskIoChart = (skipUpdate = false) => {
-  const chart = charts.diskIo
-  if (!chart) return
-  for (const dataset of chart.data.datasets || []) {
-    dataset.data = []
-  }
-  chart.data.labels = []
-  if (!skipUpdate) chart.update('none')
-}
+let historyRequest = 0
+let displayedHours = REALTIME_HISTORY_HOURS
 
 const loadAllHistory = async (hours) => {
+  const request = ++historyRequest
+  historyPending.value = true
   try {
     const allData = await fetchAllHistory(serverId, hours, apiIndex.value)
-    lastReportChartUpdateTime = 0
-    lossHistoryFields.value = Object.fromEntries(PING_FIELD_DEFS.map(item => [
-      item.lossField,
-      allData.some(row => isLossValid(row[item.lossField]))
-    ]))
-
-    if (allData.length > 0) {
-      lastReportChartUpdateTime = allData.reduce((latest, row) => {
-        const rowTime = new Date(row.timestamp).getTime()
-        return Number.isFinite(rowTime) ? Math.max(latest, rowTime) : latest
-      }, 0)
-      updateChartDataset(charts.cpu, 0, allData, fieldAccessor('cpu', true), true)
-      rebuildGpuChartDatasets(true)
-      for (const chartKey of GPU_DETAIL_CHART_KEYS) {
-        const chart = charts[chartKey]
-        if (!chart) continue
-        for (let i = 0; i < chart.data.datasets.length; i++) {
-          const dataset = chart.data.datasets[i]
-          const gpuId = dataset.gpuId
-          const accessor = gpuId ? gpuFieldAccessor(gpuId, chartKey) : () => null
-          updateChartDataset(chart, i, allData, accessor, true)
-        }
-      }
-      updateChartDataset(charts.ram, 0, allData, percentAccessor('ram_used', 'ram_total'), true)
-      updateChartDataset(charts.ram, 1, allData, percentAccessor('swap_used', 'swap_total'), true)
-      updateChartDataset(charts.disk, 0, allData, percentAccessor('disk_used', 'disk_total'), true)
-      const diskIoRows = allData.filter(hasValidDiskIoPayload)
-      if (diskIoRows.length > 0) {
-        markDiskIoDataAvailable(diskIoRows[0])
-        DISK_IO_FIELDS.forEach((field, index) => {
-          updateChartDataset(charts.diskIo, index, diskIoRows, diskIoAccessor(field), true)
-        })
-      } else {
-        clearDiskIoChart(true)
-        hasDiskIoData.value = false
-        if (hasValidDiskIoPayload(server.value) && server.value.last_updated) {
-          appendDiskIoChart(server.value, new Date(server.value.last_updated).getTime())
-        }
-      }
-      updateChartDataset(charts.proc, 0, allData, fieldAccessor('processes'), true)
-      updateChartDataset(charts.net, 0, allData, fieldAccessor('net_in_speed', true), true)
-      updateChartDataset(charts.net, 1, allData, fieldAccessor('net_out_speed', true), true)
-      updateChartDataset(charts.conn, 0, allData, fieldAccessor('tcp_conn', true), true)
-      updateChartDataset(charts.conn, 1, allData, fieldAccessor('udp_conn', true), true)
-      updateChartDataset(charts.ping, 0, allData, fieldAccessor('ping_ct', true), true)
-      updateChartDataset(charts.ping, 1, allData, fieldAccessor('ping_cu', true), true)
-      updateChartDataset(charts.ping, 2, allData, fieldAccessor('ping_cm', true), true)
-      updateChartDataset(charts.ping, 3, allData, fieldAccessor('ping_bd', true), true)
-      updateChartDataset(charts.ping, 4, allData, fieldAccessor('ping_node_1', true), true)
-      updateChartDataset(charts.ping, 5, allData, fieldAccessor('ping_node_2', true), true)
-      updateChartDataset(charts.ping, 6, allData, fieldAccessor('ping_node_3', true), true)
-      updateChartDataset(charts.ping, 7, allData, fieldAccessor('ping_node_4', true), true)
-      updateChartDataset(charts.loss, 0, allData, fieldAccessor('loss_ct', true), true)
-      updateChartDataset(charts.loss, 1, allData, fieldAccessor('loss_cu', true), true)
-      updateChartDataset(charts.loss, 2, allData, fieldAccessor('loss_cm', true), true)
-      updateChartDataset(charts.loss, 3, allData, fieldAccessor('loss_bd', true), true)
-      updateChartDataset(charts.loss, 4, allData, fieldAccessor('loss_node_1', true), true)
-      updateChartDataset(charts.loss, 5, allData, fieldAccessor('loss_node_2', true), true)
-      updateChartDataset(charts.loss, 6, allData, fieldAccessor('loss_node_3', true), true)
-      updateChartDataset(charts.loss, 7, allData, fieldAccessor('loss_node_4', true), true)
-      updateLoadChart(charts.load, allData, true)
-
-      const avg = (arr, field, skipZero = true) => {
-        const vals = arr.map(d => parseFloat(d[field])).filter(v => !isNaN(v) && (skipZero ? v !== 0 : true))
-        return vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : null
-      }
-      avgPingCt.value = avg(allData, 'ping_ct')
-      avgPingCu.value = avg(allData, 'ping_cu')
-      avgPingCm.value = avg(allData, 'ping_cm')
-      avgPingBd.value = avg(allData, 'ping_bd')
-      avgPingNode1.value = avg(allData, 'ping_node_1')
-      avgPingNode2.value = avg(allData, 'ping_node_2')
-      avgPingNode3.value = avg(allData, 'ping_node_3')
-      avgPingNode4.value = avg(allData, 'ping_node_4')
-      avgLossCt.value = avg(allData, 'loss_ct', false)
-      avgLossCu.value = avg(allData, 'loss_cu', false)
-      avgLossCm.value = avg(allData, 'loss_cm', false)
-      avgLossBd.value = avg(allData, 'loss_bd', false)
-      avgLossNode1.value = avg(allData, 'loss_node_1', false)
-      avgLossNode2.value = avg(allData, 'loss_node_2', false)
-      avgLossNode3.value = avg(allData, 'loss_node_3', false)
-      avgLossNode4.value = avg(allData, 'loss_node_4', false)
-      syncProbeChartVisibility(true)
-    }
-
-    // 所有 dataset 填充完成后由 updateAllChartTimeUnits 统一每图更新一次
-    updateAllChartTimeUnits(hours)
-    historyLoaded.value = true
-
-    await nextTick()
-
-    requestAnimationFrame(() => {
-      Object.values(charts).forEach(chart => {
-        chart.resize()
-        chart.update('none')
-      })
-    })
+    if (unmounted || request !== historyRequest) return
+    const rows = allData
+      .map(row => ({ ...row, timestamp: normalizeMetricTimestamp(row.timestamp), gpu_info: parseGpuInfo(row.gpu_info) }))
+      .filter(row => row.timestamp !== null)
+      .sort((a, b) => a.timestamp - b.timestamp)
+    historyVerificationFailed.value = false
+    historyRows.value = allData
+    renderHistory(rows)
+    displayedHours = hours
   } catch (e) {
-    if (e && e.status === 401) {
+    if (unmounted || request !== historyRequest) return
+    currentHours.value = displayedHours
+    if (e?.status === 401) {
       showLoginModal.value = true
-      currentHours.value = REALTIME_HISTORY_HOURS
-      historyLoaded.value = true
-      return
-    }
-
-    if (e && e.message === 'databaseUpgradeRequired') {
+    } else if (e?.status === 403 && appConfig?.turnstile_enabled) {
+      historyVerificationFailed.value = !reloadForTurnstile()
+    } else if (e?.status === 409 || e?.message === 'databaseUpgradeRequired') {
       if (!databaseUpgradeAlertShown) {
         databaseUpgradeAlertShown = true
-        alert(t(e.message))
+        alert(t('databaseUpgradeRequired'))
       }
-      return
+    } else {
+      console.error('Load history failed', e)
     }
-    historyLoaded.value = true
-    console.error('[ERROR] Load history failed:', e)
+  } finally {
+    if (!unmounted && request === historyRequest) {
+      historyPending.value = false
+      historyLoaded.value = true
+    }
   }
 }
 
@@ -1499,73 +1252,41 @@ const updateAllChartTimeUnits = (hours) => {
   })
 }
 
-const appendDataToChart = (chart, datasetIndex, timestamp, value, isPing = false, emptyAsNull = false) => {
+const appendDataToChart = (key, row, timestamp) => {
+  const chart = charts[key]
   if (!chart) return
-  
-  const dataset = chart.data.datasets[datasetIndex]
-  if (!dataset) return
-  
-  const time = new Date(timestamp).getTime()
-  const lastTime = getLastDatasetTimestamp(dataset.data)
-  if (lastTime && time <= lastTime) return
-
-  const startTime = Date.now() - currentHours.value * 60 * 60 * 1000
-
-  let yVal
-  if (isPing) {
-    const val = parseFloat(value)
-    yVal = (val > 0) ? val : null
-  } else if (emptyAsNull && !isLossValid(value)) {
-    yVal = null
-  } else {
-    yVal = parseFloat(value) || 0
+  const startTime = Date.now() - currentHours.value * 3600000
+  let changed = false
+  chart.data.datasets.forEach((dataset, index) => {
+    if (timestamp <= getChartTimestamp(dataset.data.at(-1))) return
+    if (key === 'ping' || key === 'loss') {
+      const probeField = key === 'ping' ? PING_LINE_DEFS[index].field : PING_LINE_DEFS[index].lossField
+      if (!hasOwn(row, probeField) || isDisabledProbeMetric(row[probeField])) return
+    }
+    const value = getChartAccessor(key, dataset, index)(row) ?? null
+    appendPointWithGapBreak(dataset.data, createChartPoint(timestamp, value))
+    dataset.data = dataset.data.filter(point => getChartTimestamp(point) >= startTime).slice(-CHART.MAX_DATA_POINTS)
+    changed = true
+  })
+  if (changed) {
+    syncChartLabels(chart)
+    chart.update('none')
   }
-  
-  dataset.data = appendPointWithGapBreak(dataset.data, createChartPoint(time, yVal))
-  
-  while (dataset.data.length > CHART.MAX_DATA_POINTS) {
-    dataset.data.shift()
-  }
-  
-  dataset.data = dataset.data.filter(d => getChartTimestamp(d) >= startTime)
-  syncChartLabels(chart)
-  
-  chart.update('none')
 }
 
-const STATIC_FIELDS = ['id', 'name', 'region', 'arch', 'os', 'kernel_version', 'cpu_info', 'cpu_cores', 'gpu_info', 'expire_date', 'server_group', 'traffic_limit', 'net_rx_monthly', 'net_tx_monthly', 'boot_time', 'timestamp', 'ip_v4', 'ip_v6']
+const STATIC_FIELDS = [
+  'id', 'name', 'region', 'arch', 'os', 'kernel_version', 'cpu_info', 'cpu_cores', 'expire_date',
+  'server_group', 'traffic_limit', 'net_rx_monthly', 'net_tx_monthly', 'boot_time', 'timestamp',
+  'ip_v4', 'ip_v6', 'tags', 'agent_version'
+]
 const REALTIME_SAMPLE_FIELDS = new Set([
   'cpu', 'ram_total', 'ram_used', 'swap_total', 'swap_used',
   'net_in_speed', 'net_out_speed', 'disk'
 ])
 const TIMING_FIELDS = new Set(['last_updated', 'sample_timestamp'])
 
-const appendLoadChartData = (timestamp, loadAvg) => {
-  const chart = charts.load
-  if (!chart) return
-
-  const loads = parseLoadAvg(loadAvg)
-  const time = new Date(timestamp).getTime()
-  const lastTime = getLastDatasetTimestamp(chart.data.datasets[0]?.data)
-  if (lastTime && time <= lastTime) return
-
-  const startTime = Date.now() - currentHours.value * 60 * 60 * 1000
-
-  for (let i = 0; i < 3; i++) {
-    chart.data.datasets[i].data = appendPointWithGapBreak(chart.data.datasets[i].data, createChartPoint(time, loads[i]))
-    while (chart.data.datasets[i].data.length > CHART.MAX_DATA_POINTS) {
-      chart.data.datasets[i].data.shift()
-    }
-    chart.data.datasets[i].data = chart.data.datasets[i].data.filter(d => getChartTimestamp(d) >= startTime)
-  }
-
-  syncChartLabels(chart)
-  chart.update('none')
-}
-
-const isRealtimeHistoryRange = () => Math.abs(Number(currentHours.value) - REALTIME_HISTORY_HOURS) < 0.001
-
-let latestReportReplayTimers = new Set()
+const isRealtimeHistoryRange = () => currentHours.value === REALTIME_HISTORY_HOURS
+const latestReportReplayTimers = new Set()
 
 const clearLatestReportReplayTimers = () => {
   latestReportReplayTimers.forEach(timer => clearTimeout(timer))
@@ -1596,6 +1317,7 @@ const buildLiveStatusData = (event) => {
 const scheduleLatestReportReplay = (event, delay) => {
   const timer = setTimeout(() => {
     latestReportReplayTimers.delete(timer)
+    if (!canOpenLiveConnection() || !isRealtimeHistoryRange()) return
     fetchCurrentStatus(buildLiveStatusData(event), {
       mergeMode: 'sample',
       chartMode: 'sample'
@@ -1677,69 +1399,29 @@ const replayLatestReportUpdates = (detailData) => {
   }
 }
 
-const appendRealtimeSampleCharts = (data, dataTimestamp) => {
-  appendDataToChart(charts.cpu, 0, dataTimestamp, data.cpu)
-  const ramPercent = (parseFloat(data.ram_total) > 0) ? (parseFloat(data.ram_used) / parseFloat(data.ram_total)) * 100 : 0
-  appendDataToChart(charts.ram, 0, dataTimestamp, ramPercent)
-  const swapPercent = (parseFloat(data.swap_total) > 0) ? (parseFloat(data.swap_used) / parseFloat(data.swap_total)) * 100 : 0
-  appendDataToChart(charts.ram, 1, dataTimestamp, swapPercent)
-  appendDataToChart(charts.net, 0, dataTimestamp, data.net_in_speed)
-  appendDataToChart(charts.net, 1, dataTimestamp, data.net_out_speed)
+const appendRealtimeSampleCharts = (data, timestamp) => {
+  for (const key of ['cpu', 'ram', 'net']) appendDataToChart(key, data, timestamp)
 }
 
-const appendDiskIoChart = (data, dataTimestamp) => {
-  if (!markDiskIoDataAvailable(data)) return
-  const io = normalizeDiskIo(data)
-  DISK_IO_FIELDS.forEach((field, index) => {
-    appendDataToChart(charts.diskIo, index, dataTimestamp, io[field])
-  })
+const appendDiskIoChart = (data, timestamp) => {
+  if (markDiskIoDataAvailable(data)) appendDataToChart('diskIo', data, timestamp)
 }
 
-const appendReportCharts = (data, dataTimestamp) => {
+const appendReportCharts = (data, timestamp) => {
   rebuildGpuChartDatasets()
-  const latestGpuList = parseGpuInfo(data.gpu_info)
-  for (const chartKey of GPU_DETAIL_CHART_KEYS) {
-    const chart = charts[chartKey]
-    if (!chart) continue
-    for (let i = 0; i < chart.data.datasets.length; i++) {
-      const dataset = chart.data.datasets[i]
-      const gpuId = dataset.gpuId
-      const found = latestGpuList.find(g => String(g.id) === String(gpuId))
-      const gpuVal = found ? gpuDetailValue(found, GPU_CHART_FIELD[chartKey]) : null
-      if (gpuVal === null || gpuVal === undefined) {
-        appendDataToChart(chart, i, dataTimestamp, null, false, true)
-      } else {
-        appendDataToChart(chart, i, dataTimestamp, gpuVal)
-      }
-    }
+  for (const key of [...GPU_DETAIL_CHART_KEYS, 'disk', 'proc', 'conn', 'ping', 'loss', 'load']) {
+    appendDataToChart(key, data, timestamp)
   }
-  const diskPercent = (parseFloat(data.disk_total) > 0) ? (parseFloat(data.disk_used) / parseFloat(data.disk_total)) * 100 : 0
-  appendDataToChart(charts.disk, 0, dataTimestamp, diskPercent)
-  appendDiskIoChart(data, dataTimestamp)
-  appendDataToChart(charts.proc, 0, dataTimestamp, data.processes)
-  appendDataToChart(charts.conn, 0, dataTimestamp, data.tcp_conn)
-  appendDataToChart(charts.conn, 1, dataTimestamp, data.udp_conn)
-
-  // 与 WSS 一致：字段不存在(undefined)或为 false 时不产生图表点，
-  // null 表示超时，保留为断点/超时提示。
-  for (const item of PING_FIELD_DEFS) {
-    const appendProbe = (chart, field, isPing) => {
-      if (!hasOwn(data, field)) return
-      if (isDisabledProbeMetric(data[field])) return
-      appendDataToChart(chart, item.datasetIndex, dataTimestamp, data[field], isPing, !isPing)
-    }
-    appendProbe(charts.ping, item.field, true)
-    appendProbe(charts.loss, item.lossField, false)
-  }
-
-  appendLoadChartData(dataTimestamp, data.load_avg)
+  appendDiskIoChart(data, timestamp)
 }
 
 const appendReportChartsThrottled = (data, dataTimestamp) => {
   if (!Number.isFinite(dataTimestamp)) return
-  if (lastReportChartUpdateTime && dataTimestamp - lastReportChartUpdateTime < REPORT_CHART_UPDATE_INTERVAL_MS) {
-    return
-  }
+  if (lastReportChartUpdateTime && dataTimestamp - lastReportChartUpdateTime < REPORT_CHART_UPDATE_INTERVAL_MS) return
+
+  // WS 只追加图表点，历史统计始终使用当前范围的 REST 快照。
+  const startTime = Date.now() - REALTIME_HISTORY_HOURS * 3600000
+  if (dataTimestamp < startTime) return
   appendReportCharts(data, dataTimestamp)
   lastReportChartUpdateTime = dataTimestamp
 }
@@ -1751,125 +1433,125 @@ const shouldMergeIncomingField = (key, mergeMode) => {
   return true
 }
 
-const fetchCurrentStatus = async (incomingData, options = {}) => {
+const fetchCurrentStatus = async (incomingData, { mergeMode = 'all', chartMode = 'all' } = {}) => {
   try {
-    const {
-      mergeMode = 'all',
-      chartMode = 'all'
-    } = options
-    let data = incomingData
-    if (!data) {
-      data = await fetchServerDetail(serverId, apiIndex.value)
-      if (!data) return
-    }
-    if (!data) return
+    const data = incomingData || await fetchServerDetail(serverId, apiIndex.value)
+    if (!data || unmounted || (chartsReady.value && !canOpenLiveConnection())) return null
 
+    const hasValidIncomingDiskIo = markDiskIoDataAvailable(data)
     if (incomingData) {
-      const newServer = { ...server.value }
-      const hasValidIncomingDiskIo = markDiskIoDataAvailable(data)
       for (const key of Object.keys(data)) {
-        if (!shouldMergeIncomingField(key, mergeMode)) {
-          continue
-        }
-        if (isDiskIoField(key) && !hasValidIncomingDiskIo) {
-          continue
-        }
-        newServer[key] = data[key]
+        if (!shouldMergeIncomingField(key, mergeMode)) continue
+        if (isDiskIoField(key) && !hasValidIncomingDiskIo) continue
+        server.value[key] = data[key]
       }
-      server.value = newServer
     } else {
+      now.value = Date.now()
       config.value = data.sysConfig || null
+      summaryServer.value = { ...data }
       server.value = data
-      markDiskIoDataAvailable(data)
-      loading.value = false
     }
-    syncProbeChartVisibility()
 
-    if (data.last_updated && chartsReady.value && isRealtimeHistoryRange()) {
-      const dataTimestamp = new Date(data.last_updated).getTime()
+    const dataTimestamp = normalizeMetricTimestamp(data.last_updated)
+    if (dataTimestamp && chartsReady.value && isRealtimeHistoryRange() && !historyPending.value) {
       if (chartMode === 'sample' || chartMode === 'all') appendRealtimeSampleCharts(data, dataTimestamp)
       if (chartMode === 'report' || chartMode === 'all') appendReportChartsThrottled(data, dataTimestamp)
     }
 
-    if (data.last_updated) {
-      lastUpdateText.value = formatTimestamp(data.last_updated)
-    }
+    if (dataTimestamp) lastUpdateText.value = formatDateTime(dataTimestamp)
     return data
   } catch (e) {
-    console.error('[ERROR] Update status failed:', e)
+    console.error('Update status failed', e)
     return null
   }
 }
 
 const setTimeRange = (hours) => {
-  clearLatestReportReplayTimers()
+  if (hours === currentHours.value || !timeOptions.some(option => option.hours === hours)) return
   if (hours > 24 && !isAdminLoggedIn()) {
     showLoginModal.value = true
     return
   }
+  clearLatestReportReplayTimers()
   currentHours.value = hours
   loadAllHistory(hours)
 }
 
 const goToLogin = () => {
   showLoginModal.value = false
-  router.push({
-    path: '/admin',
-    query: { apiIndex: String(apiIndex.value) }
-  })
+  if (hasMultipleApiBases() || hasConfiguredApiBase()) {
+    router.push({ path: '/admin', query: { apiIndex: String(apiIndex.value) } })
+  } else {
+    window.location.assign(ADMIN_ENTRY_URL)
+  }
 }
 
 let liveSocket = null
 let liveConnectionClosedByUser = false
+let resyncing = false
+let needsVisibilitySync = document.hidden
+let initialLoaded = false
+let initInProgress = false
 
-const initChartsOnMount = async () => {
-  if (isInitializingCharts || chartsReady.value) return
-  isInitializingCharts = true
+const canOpenLiveConnection = () => !unmounted && !document.hidden &&
+  !liveConnectionClosedByUser && !showLiveTimeoutModal.value
 
-  await nextTick()
-  
-  const allRefsReady = cpuChartRef.value && gpuChartRef.value && gpuMemChartRef.value && gpuClockChartRef.value && gpuPowerChartRef.value && ramChartRef.value && diskChartRef.value && diskIoChartRef.value &&
-    netChartRef.value && procChartRef.value && connChartRef.value && pingChartRef.value && lossChartRef.value && loadChartRef.value
-  
-  if (allRefsReady) {
-    try {
-      initCharts()
-      chartsReady.value = true
-    } finally {
-      isInitializingCharts = false
-    }
-  } else {
-    isInitializingCharts = false
-    setTimeout(initChartsOnMount, 30)
+const openLiveConnection = () => {
+  if (!canOpenLiveConnection()) return
+  if (liveSocket) {
+    liveSocket.reconnect()
+    return
   }
+  liveSocket = createLiveSocket(String(serverId), {
+    replay: false,
+    timeoutMinutes: frontendWsTimeoutMinutes.value,
+    onMessage: handleLiveMessage,
+    onTimeout: () => {
+      if (unmounted) return
+      clearLatestReportReplayTimers()
+      showLiveTimeoutModal.value = true
+    }
+  }, apiIndex.value)
 }
 
-const handleVisibility = () => {
-  if (!liveSocket) return
+const handleVisibility = async () => {
   if (document.hidden) {
+    needsVisibilitySync = true
     clearLatestReportReplayTimers()
-    liveSocket.close()
-  } else if (showLiveTimeoutModal.value || liveConnectionClosedByUser) {
+    liveSocket?.close()
     return
-  } else {
-    liveSocket.reconnect()
+  }
+  if (!canOpenLiveConnection() || resyncing || initInProgress) return
+  if (!initialLoaded) return init()
+  if (!needsVisibilitySync) return
+  resyncing = true
+  try {
+    const latest = await fetchCurrentStatus()
+    if (!canOpenLiveConnection()) return
+    needsVisibilitySync = false
+    if (latest) replayLatestReportUpdates(latest)
+    openLiveConnection()
+  } finally {
+    resyncing = false
   }
 }
 
 const closeLiveConnection = () => {
   showLiveTimeoutModal.value = false
   liveConnectionClosedByUser = true
+  clearLatestReportReplayTimers()
   liveSocket?.close()
 }
 
 const continueLiveConnection = () => {
   showLiveTimeoutModal.value = false
   liveConnectionClosedByUser = false
-  liveSocket?.reconnect()
+  if (needsVisibilitySync) handleVisibility()
+  else openLiveConnection()
 }
 
 const handleLiveMessage = (msg) => {
-  if (!msg || msg.type !== 'batchUpdate') return
+  if (!canOpenLiveConnection() || msg?.type !== 'batchUpdate') return
   const updates = Array.isArray(msg.updates) ? msg.updates : []
   const matchedUpdates = updates.filter(update => update && String(update.serverId) === String(serverId))
   if (matchedUpdates.length === 0) return
@@ -1881,64 +1563,439 @@ const handleLiveMessage = (msg) => {
   }
 }
 
-const getInjectedRuntimeConfig = () => {
-  if (!appConfig) return null
-  if (Array.isArray(appConfig.site_configs) && appConfig.site_configs[apiIndex.value]) {
-    return appConfig.site_configs[apiIndex.value]
-  }
-  return apiIndex.value === 0 ? appConfig : null
-}
-
 const loadThemeOptionsFromConfig = async () => {
   try {
-    const runtimeConfig = getInjectedRuntimeConfig() || await fetchConfig(apiIndex.value)
-    frontendWsTimeoutMinutes.value = normalizeLiveSocketTimeoutMinutes(runtimeConfig?.frontend_ws_timeout_minutes)
-    if (runtimeConfig && Object.prototype.hasOwnProperty.call(runtimeConfig, 'theme_options')) {
-      applyMikusThemeOptions(runtimeConfig.theme_options)
-    }
+    const runtimeConfig = appConfig ? getInjectedRuntimeConfig() : await fetchConfig(apiIndex.value)
+    if (unmounted || !runtimeConfig) return
+    lineLabels.value = runtimeConfig
+    frontendWsTimeoutMinutes.value = normalizeLiveSocketTimeoutMinutes(runtimeConfig.frontend_ws_timeout_minutes)
+    themeOptions.value = normalizeThemeOptions(runtimeConfig.theme_options)
   } catch (e) {
-    console.log('[INFO] Detail theme config pending...', e)
+    console.warn('Detail theme config unavailable', e)
   }
 }
 
+let themeConfigPromise
 const init = async () => {
-  const [initialData] = await Promise.all([
-    fetchCurrentStatus(),
-    loadThemeOptionsFromConfig()
-  ])
-  await initChartsOnMount()
-
-  await loadAllHistory(currentHours.value)
-  replayLatestReportUpdates(initialData)
-
-  liveSocket = createLiveSocket(String(serverId), {
-    replay: false,
-    timeoutMinutes: frontendWsTimeoutMinutes.value,
-    onMessage: handleLiveMessage,
-    onTimeout: () => {
-      showLiveTimeoutModal.value = true
-    },
-    onStatus: ({ connected }) => {}
-  }, apiIndex.value)
-
-  document.addEventListener('visibilitychange', handleVisibility)
-}
-
-watch([cpuChartRef, gpuChartRef, gpuMemChartRef, gpuClockChartRef, gpuPowerChartRef, ramChartRef, diskChartRef, diskIoChartRef, netChartRef, procChartRef, connChartRef, pingChartRef, lossChartRef, loadChartRef], () => {
-  if (!chartsReady.value) {
-    initChartsOnMount()
+  if (initialLoaded || initInProgress || !canOpenLiveConnection()) return
+  if (!serverId || String(serverId).toLowerCase() === 'all') {
+    router.push('/')
+    return
   }
-})
+  initInProgress = true
+  needsVisibilitySync = false
+  loading.value = true
+  loadFailed.value = false
+  let initialData
+  try {
+    const [data] = await Promise.all([
+      fetchCurrentStatus(),
+      themeConfigPromise ??= loadThemeOptionsFromConfig()
+    ])
+    if (unmounted) return
+    initialData = data
+    loadFailed.value = !initialData
+    loading.value = false
+    if (initialData) {
+      await nextTick()
+      if (unmounted) return
+      initCharts()
+      chartsReady.value = true
+      await loadAllHistory(currentHours.value)
+      initialLoaded = true
+    }
+  } finally {
+    initInProgress = false
+  }
+  if (!canOpenLiveConnection()) return
+  if (needsVisibilitySync) return handleVisibility()
+  if (!initialLoaded) return
+  replayLatestReportUpdates(initialData)
+  openLiveConnection()
+}
 
 onMounted(() => {
+  window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
+  document.addEventListener('visibilitychange', handleVisibility)
+  // 上报中断后也能按时间显示离线，仅刷新本地时钟。
+  clockTimer = setInterval(() => {
+    if (canOpenLiveConnection()) now.value = Date.now()
+  }, 30000)
   init()
 })
 
 onUnmounted(() => {
+  unmounted = true
+  clearInterval(clockTimer)
+  window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)
   document.removeEventListener('visibilitychange', handleVisibility)
-  if (liveSocket) liveSocket.close()
+  liveSocket?.close()
   clearLatestReportReplayTimers()
-  lastGpuSignature = ''
   safeDestroyCharts()
 })
 </script>
+
+<style scoped>
+.detail-page {
+  --surface: var(--glass-bg, rgba(20, 30, 49, .69));
+  --surface-strong: var(--glass-bg-strong, rgba(24, 36, 57, .94));
+  --inset: var(--glass-bg-subtle, rgba(184, 210, 255, .055));
+  --edge: var(--glass-border, rgba(207, 226, 255, .12));
+  --hover-edge: var(--glass-border-hover, rgba(198, 224, 255, .28));
+  --shadow: var(--glass-shadow, 0 12px 36px rgba(0, 8, 24, .16));
+  --highlight: var(--accent-primary, var(--accent-green, #78b6ff));
+  --highlight-soft: var(--accent-primary-soft, color-mix(in srgb, var(--highlight) 14%, transparent));
+  --secondary: var(--text-secondary, #aebed4);
+  --muted: var(--text-muted, #9aaec9);
+  --gap: clamp(14px, 1.6vw, 24px);
+  min-height: 100vh;
+  color: var(--text-primary, #edf4ff);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+:global(body.light .detail-page) {
+  --surface: var(--glass-bg, rgba(255, 255, 255, .74));
+  --surface-strong: var(--glass-bg-strong, rgba(255, 255, 255, .96));
+  --inset: var(--glass-bg-subtle, rgba(82, 114, 164, .055));
+  --edge: var(--glass-border, rgba(54, 80, 120, .12));
+  --hover-edge: var(--glass-border-hover, rgba(54, 80, 120, .24));
+  --shadow: var(--glass-shadow, 0 12px 36px rgba(39, 59, 93, .08));
+  --highlight: var(--accent-primary, var(--accent-green, #235dba));
+  --secondary: var(--text-secondary, #51647b);
+  --muted: var(--text-muted, #61728a);
+  color: var(--text-primary, #17283f);
+}
+
+.detail-content {
+  padding-block: var(--gap);
+}
+
+.detail-back, .detail-ranges, .detail-host-card, .detail-chart-card,
+.detail-state, .detail-modal-dialog, .detail-modal-overlay :deep(.live-timeout-dialog) {
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  border-radius: var(--glass-radius, 22px);
+  box-shadow: var(--shadow);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 18px));
+  backdrop-filter: blur(var(--glass-blur, 18px));
+}
+
+.detail-nav, .detail-host-header, .detail-host-name, .detail-badges,
+.detail-chart-header, .detail-readings, .detail-summary, .detail-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.detail-nav, .detail-host-header {
+  justify-content: space-between;
+  margin-bottom: var(--gap);
+}
+
+.detail-content button, .detail-modal-dialog button, .detail-modal-overlay :deep(button),
+.detail-back, .detail-expand-button {
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+  cursor: pointer;
+  transition: color .18s, background-color .18s, border-color .18s;
+}
+
+.detail-content :focus-visible, .detail-modal-dialog button:focus-visible {
+  outline: 2px solid var(--highlight);
+  outline-offset: 2px;
+}
+
+.detail-back, .detail-ranges {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  min-height: 42px;
+  font-weight: 550;
+  font-size: 13px;
+}
+
+.detail-back {
+  gap: 6px;
+  padding: 0 18px 0 13px;
+  text-decoration: none;
+}
+
+.detail-ranges {
+  padding: 4px;
+  gap: 2px;
+  color: var(--secondary);
+}
+
+.detail-ranges button {
+  min-height: 32px;
+  min-width: 44px;
+  padding-inline: 12px;
+  border-radius: inherit;
+  border: none;
+  background: transparent;
+}
+
+.detail-back:hover, .detail-ranges button:hover {
+  border-color: var(--hover-edge);
+  background-color: var(--inset);
+  color: var(--highlight);
+}
+
+.detail-ranges button[aria-pressed="true"],
+.detail-badges .detail-group, .detail-modal-actions .detail-primary,
+.detail-modal-overlay :deep(.btn-primary) {
+  background: var(--highlight-soft);
+  color: var(--highlight);
+}
+
+.detail-state {
+  min-height: 240px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--secondary);
+}
+
+.detail-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid var(--edge);
+  border-top-color: var(--highlight);
+  animation: detail-spin .8s linear infinite;
+}
+
+@keyframes detail-spin { to { transform: rotate(360deg); } }
+
+.detail-host-card {
+  padding: clamp(16px, 2vw, 30px);
+  margin-bottom: var(--gap);
+}
+
+.detail-identity, .detail-host-name h1 { min-width: 0; }
+.detail-host-name > svg, .detail-flag { flex-shrink: 0; }
+.detail-flag { width: 30px; height: 21px; object-fit: cover; border-radius: 4px; }
+.detail-host-name :deep(.os-icon-img) { width: 22px; height: 22px; }
+
+.detail-host-name h1 {
+  font-size: clamp(20px, 2vw, 26px);
+  letter-spacing: -.025em;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.detail-badges { flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.detail-badges:empty { display: none; }
+
+.detail-badges span, .detail-status, .detail-summary li {
+  border: 1px solid var(--edge);
+  background: var(--inset);
+  color: var(--secondary);
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 999px;
+  overflow-wrap: anywhere;
+}
+
+.detail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 13px;
+  white-space: nowrap;
+  font-weight: 600;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.detail-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 10px currentColor;
+}
+
+.detail-info-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 222px), 1fr));
+  gap: 10px;
+}
+
+.detail-info-grid > div {
+  padding: 12px 15px;
+  border-radius: var(--glass-radius-sm, 13px);
+  border: 1px solid var(--edge);
+  background: var(--inset);
+}
+
+.detail-info-grid dt, .detail-reading small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+
+.detail-info-grid dd {
+  font-weight: 550;
+  overflow-wrap: anywhere;
+  margin: 4px 0 0;
+}
+
+.detail-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap);
+}
+
+.detail-chart-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: clamp(16px, 1.6vw, 24px);
+  transition: border-color .18s;
+}
+
+.detail-chart-card:hover { border-color: var(--hover-edge); }
+.detail-expanded { grid-column: 1 / -1; }
+.detail-latency { scroll-margin-top: 84px; }
+
+.detail-chart-header {
+  min-height: 44px;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.detail-chart-header h2 {
+  font-size: 16px;
+  font-weight: 620;
+  margin-right: auto;
+  line-height: 1.35;
+}
+
+.detail-chart-header strong { font-size: 17px; font-weight: 600; text-align: right; }
+.detail-reading { display: grid; text-align: right; }
+.detail-readings { flex-wrap: wrap; gap: 4px 12px; color: var(--secondary); font-size: 13px; }
+.detail-chart-header .detail-readings { justify-content: flex-end; }
+.detail-readings b, .detail-summary b { color: var(--text-primary, inherit); font-weight: 600; }
+
+.detail-content .detail-expand-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background-color: var(--inset);
+  color: var(--secondary);
+}
+
+.detail-content .detail-expand-button:is(:hover, [aria-pressed="true"]) {
+  background: var(--highlight-soft);
+  color: var(--highlight);
+  border-color: var(--hover-edge);
+}
+
+.detail-summary {
+  list-style: none;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.detail-summary li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 5px;
+  padding: 6px 10px;
+  border-radius: var(--glass-radius-sm, 12px);
+}
+
+.detail-summary span { white-space: nowrap; }
+.detail-content .detail-good { color: var(--semantic-green, var(--accent-green, #21bd8c)); }
+.detail-content .detail-warn { color: var(--semantic-yellow, var(--accent-yellow, #e7a333)); }
+.detail-content .detail-bad { color: var(--semantic-red, var(--accent-red, #ef646a)); }
+
+.detail-chart-body {
+  position: relative;
+  flex: 1 0 235px;
+  min-width: 0;
+  min-height: 235px;
+  margin-top: 8px;
+}
+
+.detail-expanded .detail-chart-body { min-height: clamp(290px, 42vh, 480px); }
+
+.detail-modal-dialog::backdrop, .detail-modal-overlay {
+  background: rgba(6, 13, 27, .44);
+  backdrop-filter: blur(8px);
+}
+
+.detail-modal-dialog, .detail-modal-overlay :deep(.live-timeout-dialog) {
+  background: var(--surface-strong);
+  color: inherit;
+  font: inherit;
+  width: min(420px, 90vw);
+  margin: auto;
+  padding: 24px;
+}
+
+.detail-modal-dialog h2, .detail-modal-overlay :deep(.live-timeout-message strong) {
+  font-size: 18px;
+  margin-bottom: 10px;
+}
+
+.detail-modal-dialog p, .detail-modal-overlay :deep(.live-timeout-message p) { color: var(--secondary); }
+.detail-modal-overlay :deep(.modal-header), .detail-modal-overlay :deep(.live-timeout-icon) { display: none; }
+.detail-modal-overlay :deep(.live-timeout-message) { background: transparent; border: 0; padding: 0; }
+
+.detail-modal-actions, .detail-modal-overlay :deep(.modal-footer) {
+  justify-content: flex-end;
+  margin-top: 22px;
+  border: 0;
+  padding: 0;
+}
+
+.detail-modal-actions button, .detail-modal-overlay :deep(.btn) {
+  background-color: var(--inset);
+  border: 1px solid var(--edge);
+  border-radius: var(--glass-radius-sm, 12px);
+  padding: 8px 16px;
+}
+
+.detail-modal-actions button:hover, .detail-modal-overlay :deep(.btn:hover) { border-color: var(--hover-edge); }
+
+@media (max-width: 880px) {
+  .detail-charts-grid { grid-template-columns: minmax(0, 1fr); }
+  .detail-info-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 650px) {
+  .detail-nav { flex-wrap: wrap; }
+  .detail-ranges { width: 100%; gap: 0; }
+  .detail-ranges button { flex: 1; min-width: 0; font-size: 12px; padding-inline: 0; }
+  .detail-host-header { align-items: flex-start; }
+  .detail-host-name { gap: 6px; }
+  .detail-status { padding: 4px 9px; }
+  .detail-info-grid { gap: 7px; }
+  .detail-info-grid > div { padding: 10px; font-size: 13px; }
+  .detail-chart-header { display: grid; grid-template-columns: 1fr auto; gap: 7px; }
+  .detail-chart-header .detail-expand-button { grid-area: 1 / 2; }
+  .detail-chart-header > :is(.detail-readings, .detail-reading, strong) {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    text-align: left;
+  }
+  .detail-reading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+  .detail-reading small { font-size: 11px; }
+  .detail-chart-body { flex-basis: 210px; min-height: 210px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .detail-spinner { animation: none; }
+}
+</style>

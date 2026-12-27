@@ -1,1388 +1,708 @@
 <template>
-  <div class="container" :class="{ 'mikus-dashboard': isMikusTheme }">
-    <TerminalHeader :title="sysConfig.site_title || DEFAULT_SITE_TITLE" />
-    
-    <div v-if="isLoading" class="loading-state" :class="{ 'mikus-loading-state': isMikusTheme }">
-      <template v-if="isMikusTheme">
-        <div class="mikus-loading-inner">
-          <img class="mikus-loading-gif" :src="mikusAsset('loli.gif')" alt="Loading">
-          <div class="mikus-loading-brand">
-            <img class="mikus-loading-logo" :src="mikusAsset('miku.png')" alt="">
-            <span>{{ sysConfig.site_title || 'CF Server Monitor' }}</span>
-          </div>
-          <div class="mikus-loading-progress" aria-hidden="true">
-            <div class="mikus-loading-progress-fill"></div>
-          </div>
-          <div class="mikus-loading-status">$ {{ trans.loading }}</div>
-        </div>
-      </template>
+  <div class="glass-dashboard">
+    <GlassNavbar
+      :title="sysConfig.site_title || DEFAULT_SITE_TITLE"
+      :theme-options="dashboardThemeOptions"
+      mode="dashboard"
+      :search-query="searchQuery"
+      :sort-by="sortBy"
+      :current-view="currentView"
+      :currency="financeCurrency"
+      :show-price="Boolean(sysConfig.show_price)"
+      @update:search-query="searchQuery = $event"
+      @update:sort-by="sortBy = $event"
+      @update:current-view="switchView"
+      @update:currency="handleCurrencyChange"
+    />
+
+    <main class="dashboard-content">
+      <div v-if="isLoading" class="page-message surface" role="status">{{ trans.loading || (isZh ? '正在加载…' : 'Loading…') }}</div>
       <template v-else>
-        <div class="loading-spinner"></div>
-        <div class="loading-text">$ {{ trans.loading }}</div>
-      </template>
-    </div>
-
-    <template v-else>
-    <div class="nav-area">
-      <div class="header-row">
-        <div class="site-title">$ {{ sysConfig.site_title || DEFAULT_SITE_TITLE }}</div>
-        <div class="controls-group">
-          <div class="view-toggle">
-            <button
-              class="toggle-btn"
-              :class="{ active: currentView === 'bar' }"
-              @click="switchView('bar')"
-            >▤ {{ trans.barChart }}</button>
-            <button
-              class="toggle-btn"
-              :class="{ active: currentView === 'ring' }"
-              @click="switchView('ring')"
-            >◌ {{ trans.ringChart }}</button>
-            <button
-              class="toggle-btn"
-              :class="{ active: currentView === 'table' }"
-              @click="switchView('table')"
-            >≡ {{ trans.table }}</button>
-            <button
-              class="toggle-btn"
-              :class="{ active: currentView === 'map' }"
-              @click="switchView('map')"
-            >◉ {{ trans.map }}</button>
+        <div v-if="dashboardThemeOptions.show_overview" class="overview">
+          <div v-if="dashboardThemeOptions.show_overview_online" class="surface overview-item">
+            <span class="overview-label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+              {{ trans.overviewOnline || (isZh ? '节点在线' : 'Online') }}
+            </span>
+            <div class="overview-number">
+              <b class="positive">{{ stats.online }}</b>
+              <span :title="trans.overviewTotalNodes || trans.totalServers"> / {{ stats.total }}</span>
+            </div>
+            <div class="overview-foot">
+              <span :class="{ negative: stats.offline > 0 }">{{ offlineCountText }}</span>
+              <time>{{ clock }}</time>
+            </div>
           </div>
-        </div>
-      </div>
-      <div class="filter-wrap" ref="filterWrap">
-        <div class="filter-bar" id="ajax-filters">
+          <div v-if="dashboardThemeOptions.show_overview_speed" class="surface overview-item">
+            <span class="overview-label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="1.5"/></svg>
+              {{ trans.overviewSpeed || trans.realtimeSpeed || (isZh ? '实时网速' : 'Live speed') }}
+            </span>
+            <div class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.speedIn) }}/s</div>
+            <div class="overview-foot"><span><b class="positive">↑</b> {{ formatBytes(stats.speedOut) }}/s</span></div>
+          </div>
+          <div v-if="dashboardThemeOptions.show_overview_traffic" class="surface overview-item">
+            <span class="overview-label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m5 10V4m6 16v-7m5 7V7"/></svg>
+              {{ trans.overviewTraffic || trans.totalTraffic || (isZh ? '累计流量' : 'Traffic') }}
+            </span>
+            <div class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.rx) }}</div>
+            <div class="overview-foot"><span><b class="positive">↑</b> {{ formatBytes(stats.tx) }}</span></div>
+          </div>
           <button
-            v-for="item in visibleFilterOptions"
-            :key="item.code"
-            type="button"
-            class="filter-tag"
-            :class="{ active: currentFilter === item.code, 'filter-tag-unknown': item.code === 'unknown' }"
-            :data-filter="item.code"
-            @click="setFilter(item.code)"
+            v-if="sysConfig.show_price && dashboardThemeOptions.show_overview_value"
+            type="button" class="surface overview-item finance-trigger" aria-haspopup="dialog" @click="openFinance"
           >
-            <span v-if="item.code === 'unknown'" class="filter-tag-icon">🏳️</span>
-            <img v-else-if="item.flagCode" :src="getPublicAssetUrl('flags/' + item.flagCode + '.svg')" :alt="item.code">
-            <span class="filter-tag-label">{{ item.label }}</span>
-            <span class="filter-tag-count">{{ item.count }}</span>
+            <span class="overview-label">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8V5H5a2 2 0 0 0 0 4h16v11H5a2 2 0 0 1-2-2V7m18 6h-5v3h5"/></svg>
+              {{ trans.overviewValue || trans.remainingValue || (isZh ? '剩余价值' : 'Remaining value') }}
+            </span>
+            <div class="overview-number">{{ remainingValue.symbol }}{{ remainingValue.value }}</div>
+            <div class="overview-foot"><span>{{ financeCurrency }}</span><span class="down" aria-hidden="true">↗</span></div>
           </button>
-          <div v-if="overflowFilterOptions.length > 0" class="filter-more" :class="{ active: isOverflowFilterActive }">
+        </div>
+
+        <div class="filter-tools">
+          <div class="filter-switch surface">
             <button
-              type="button"
-              class="filter-tag filter-more-btn"
-              :class="{ active: isOverflowFilterActive }"
-              @click.stop="toggleFilterMore"
+              v-for="dimension in dimensions" :key="dimension.key" type="button"
+              :aria-pressed="filterDimension === dimension.key" @click="setDimension(dimension.key)"
+            >{{ dimension.label }}</button>
+          </div>
+          <div class="filter-items">
+            <button
+              v-for="item in filterOptions" :key="item.key" type="button" class="surface"
+              :aria-pressed="currentFilter === item.key" @click="currentFilter = currentFilter === item.key ? 'all' : item.key"
             >
-              <span class="filter-tag-label">{{ filterMoreLabel }}</span>
-              <span class="filter-tag-count">{{ overflowFilterOptions.length }}</span>
+              <img v-if="item.flag" :src="item.flag" alt="">
+              <span class="filter-name" :title="item.label">{{ item.label }}</span>
+              <span class="count">{{ item.count }}</span>
             </button>
-            <div v-if="filterMoreOpen" class="filter-more-menu">
-              <button
-                v-for="item in overflowFilterOptions"
-                :key="item.code"
-                type="button"
-                class="filter-tag filter-more-item"
-                :class="{ active: currentFilter === item.code, 'filter-tag-unknown': item.code === 'unknown' }"
-                :data-filter="item.code"
-                @click="setFilter(item.code)"
-              >
-                <span v-if="item.code === 'unknown'" class="filter-tag-icon">🏳️</span>
-                <img v-else-if="item.flagCode" :src="getPublicAssetUrl('flags/' + item.flagCode + '.svg')" :alt="item.code">
-                <span class="filter-tag-label">{{ item.label }}</span>
-                <span class="filter-tag-count">{{ item.count }}</span>
-              </button>
+          </div>
+        </div>
+
+        <div v-if="!filteredServers.length" class="page-message surface" role="status">
+          <template v-if="servers.length">{{ trans.noData || (isZh ? '没有符合条件的节点' : 'No matches') }}</template>
+          <template v-else>{{ trans.noServer }} <a :href="adminHref">{{ trans.backToAdmin }}</a>{{ trans.noServerSuffix }}</template>
+        </div>
+        <ServerTable
+          v-else-if="currentView === 'table'" :servers="filteredServers" :sys-config="sysConfig"
+          :currency="financeCurrency" :exchange-rates="exchangeRates" :now="now" :get-server-link="getServerLink"
+        />
+        <template v-else>
+          <section v-for="group in sections" :key="group.key" class="node-section">
+            <h2 v-if="group.heading">{{ group.heading }} <span class="count">{{ group.servers.length }}</span></h2>
+            <div class="node-grid" :class="{ compact: currentView === 'compact' }">
+              <component
+                :is="currentView === 'compact' ? ServerCompactCard : ServerCard"
+                v-for="server in group.servers" :key="serverKey(server)"
+                :server="server" :sys-config="sysConfig" :to="getServerLink(server)"
+                :currency="financeCurrency" :exchange-rates="exchangeRates"
+                v-bind="currentView === 'card' ? { latencyTo: getServerLatencyLink(server) } : {}"
+              />
             </div>
+          </section>
+        </template>
+      </template>
+    </main>
+
+    <dialog ref="financeDialog" class="surface dashboard-modal" aria-labelledby="finance-heading" @click.self="financeDialog?.close()" @close="financeOpen = false">
+      <div v-if="financeOpen" class="dialog-content">
+        <header>
+          <h2 id="finance-heading">{{ isZh ? '资产汇总' : 'Finance summary' }}</h2>
+          <button type="button" class="dismiss" :aria-label="trans.close" @click="financeDialog?.close()">×</button>
+        </header>
+        <div class="finance-figures">
+          <div v-for="item in financeItems" :key="item.label">
+            <span>{{ item.label }}</span>
+            <strong>{{ item.amount.symbol }}{{ item.amount.value }}</strong>
           </div>
         </div>
-        <div ref="filterMeasure" class="filter-measure" aria-hidden="true">
-          <button
-            v-for="item in filterOptionEntries"
-            :key="item.code"
-            type="button"
-            class="filter-tag filter-measure-tag"
-          >
-            <span v-if="item.code === 'unknown'" class="filter-tag-icon">🏳️</span>
-            <img v-else-if="item.flagCode" :src="getPublicAssetUrl('flags/' + item.flagCode + '.svg')" :alt="item.code">
-            <span class="filter-tag-label">{{ item.label }}</span>
-            <span class="filter-tag-count">{{ item.count }}</span>
-          </button>
-          <button ref="filterMoreMeasure" type="button" class="filter-tag filter-more-btn">
-            <span class="filter-tag-label">{{ filterMoreLabel }}</span>
-            <span class="filter-tag-count">{{ filterOptionEntries.length }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <div class="global-stats" :class="{ 'mikus-global-stats': isMikusTheme }">
-      <div v-if="isMikusTheme" class="mikus-stats-mascot" aria-hidden="true">
-        <img class="mikus-stats-mascot-img" :src="mikusAsset('QWQ.webp')" alt="">
-      </div>
-      <div class="stat-item">
-        <div class="stat-label">{{ trans.servers }}</div>
-        <div class="stat-main-value stat-main-value-sm stat-sub-info">
-          <span class="stat-online-color">{{ trans.online }}:{{ stats.online }}</span>
-          <span class="stat-sep">|</span>
-          <span class="stat-offline-color">{{ trans.offline }}:{{ stats.offline }}</span>
-        </div>
-      </div>
-      <div class="stat-item">
-        <div class="stat-label">{{ trans.totalTraffic }}</div>
-        <div class="stat-main-value stat-main-value-sm">
-          <span>↓ {{ formatBytes(stats.globalNetRx) }}</span>
-          <span class="stat-sep">|</span>
-          <span>↑ {{ formatBytes(stats.globalNetTx) }}</span>
-        </div>
-      </div>
-      <div class="stat-item" :class="{ 'stat-item-full': !sysConfig.show_price }">
-        <div class="stat-label">{{ trans.realtimeSpeed }}</div>
-        <div class="stat-main-value stat-main-value-sm">
-          <span class="stat-net-down-color">↓ {{ formatBytes(stats.globalSpeedIn) }}/s</span>
-          <span class="stat-sep">|</span>
-          <span class="stat-net-up-color">↑ {{ formatBytes(stats.globalSpeedOut) }}/s</span>
-        </div>
-      </div>
-      <div
-        v-if="sysConfig.show_price"
-        class="stat-item stat-action-item"
-        @click="financeModalOpen = true"
-      >
-        <div class="stat-label">{{ trans.remainingValue }}</div>
-        <div class="stat-main-value stat-main-value-sm">
-          {{ formattedRemainingValue.symbol }}{{ formattedRemainingValue.value }}
-          <span class="finance-currency-code">{{ formattedRemainingValue.currency }}</span>
-        </div>
-      </div>
-    </div>
-
-    <div id="view-card" class="view-panel" :class="{ active: isCardView, 'high-density': filteredServers.length > 12 }">
-      <div v-if="groupedServers.length === 0" class="empty-state">
-        [!] {{ trans.noServer }} <a href="/admin#/admin" class="admin-link-color">{{ trans.backToAdmin }}</a>{{ trans.noServerSuffix }}
-      </div>
-      <div v-else>
-        <div v-for="group in groupedServers" :key="group.name" class="group-section">
-          <div class="group-header" :data-group="group.name">
-            <span class="prompt-sign">#</span> {{ group.name }} <span class="group-count">[{{ group.servers.length }}]</span>
-          </div>
-          <div class="servers-grid">
-            <component
-              :is="currentCardComponent"
-              v-for="server in group.servers"
-              :key="server.id + '-' + currentView"
-              :server="server"
-              :sys-config="sysConfig"
-              :to="getServerLink(server)"
-            />
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div id="view-table" class="view-panel" :class="{ active: currentView === 'table' }">
-      <div class="table-container">
-        <table class="terminal-table">
-          <thead>
-            <tr>
-              <th></th>
-              <th>{{ trans.hostname }}</th>
-              <th>{{ trans.region }}</th>
-              <th>{{ trans.osArch }}</th>
-              <th>CPU</th>
-              <th>{{ trans.ram }}</th>
-              <th>{{ trans.disk }}</th>
-              <th>{{ trans.use }}</th>
-              <th class="table-col-conn">TCP/UDP</th>
-              <th width="95">{{ trans.dl }}</th>
-              <th width="95">{{ trans.ul }}</th>
-              <th width="70">{{ trans.update }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="isLoading">
-              <td class="table-empty-state" colspan="12">
-                <div class="loading-spinner-small"></div>
-                <span>$ {{ trans.loading }}</span>
-              </td>
-            </tr>
-            <tr v-else-if="filteredServers.length === 0">
-              <td class="table-empty-state" colspan="12">[*] {{ trans.noData }}</td>
-            </tr>
-            <tr 
-              v-for="server in filteredServers" 
-              :key="server.id"
-              @click="goToServer(server)"
-              class="table-cursor-pointer"
-              :data-region="(server.region || 'xx').toLowerCase()"
-            >
-              <td class="table-center-cell">
-                <div class="status-indicator table-status-indicator-inline" :style="{ background: getStatusColor(server) }"></div>
-              </td>
-              <td><b class="table-server-name">{{ server.name }}</b></td>
-              <td>
-                <span v-if="server.region && server.region !== 'xx'" class="country-os-icons">
-                  <img :src="getPublicAssetUrl('flags/' + getFlagRegionCode(server.region) + '.svg')" :alt="server.region" class="flag-img">
-                </span>
-                <span v-else class="country-os-icons">
-                  <span class="flag-fallback">🏳️</span>
-                </span>
-                {{ (server.region || 'XX').toUpperCase() }}
-              </td>
-              <td>
-                <span class="table-system-info">
-                  <OsIcon :os="server.os" />
-                  <span class="os-label">{{ formatSystemOs(server.os) }} / {{ server.arch || 'N/A' }} </span>
-                </span>
-              </td>
-              <td>
-                <div class="table-stat">
-                  <div class="stat-bar-container stat-bar-small table-usage-bar">
-                  <div class="stat-bar-fill" :style="{ transform: 'scaleX(' + (Math.max(0, Math.min(100, parseFloat(server.cpu) || 0)) / 100) + ')', background: getUsageColor(parseFloat(server.cpu) || 0) }"></div>
-                </div>
-                  <span>{{ (parseFloat(server.cpu) || 0).toFixed(1) }}%</span>
-                </div>
-              </td>
-              <td>
-                <div class="table-stat">
-                  <div class="stat-bar-container table-usage-bar">
-                    <div class="stat-bar-fill" :style="{ transform: 'scaleX(' + (Math.max(0, Math.min(100, server.ram_total > 0 ? ((server.ram_used / server.ram_total) * 100) : 0)) / 100) + ')', background: getUsageColor(server.ram_total > 0 ? ((server.ram_used / server.ram_total) * 100) : 0) }"></div>
-                  </div>
-                  <span>{{ server.ram_total > 0 ? ((server.ram_used / server.ram_total) * 100).toFixed(2) : '0.00' }}%</span>
-                </div>
-              </td>
-              <td>
-                <div class="table-stat">
-                  <div class="stat-bar-container table-usage-bar">
-                    <div class="stat-bar-fill" :style="{ transform: 'scaleX(' + (Math.max(0, Math.min(100, server.disk_total > 0 ? ((server.disk_used / server.disk_total) * 100) : 0)) / 100) + ')', background: getUsageColor(server.disk_total > 0 ? ((server.disk_used / server.disk_total) * 100) : 0) }"></div>
-                  </div>
-                  <span>{{ server.disk_total > 0 ? ((server.disk_used / server.disk_total) * 100).toFixed(2) : '0.00' }}%</span>
-                </div>
-              </td>
-              <td v-if="sysConfig.show_tf && server.traffic_limit">
-                <div class="table-stat">
-                    <div class="stat-bar-container stat-bar-small table-usage-bar">
-                    <div class="stat-bar-fill" :style="{ transform: 'scaleX(' + (Math.max(0, Math.min(100, calcTrafficUsagePercent(server))) / 100) + ')', background: getUsageColor(calcTrafficUsagePercent(server)) }"></div>
-                  </div>
-                  <span>{{ calcTrafficUsagePercent(server).toFixed(1) }}%</span>
-                </div>
-              </td>
-              <td v-else>-</td>
-              <td class="table-conn-cell">
-                <span class="conn-pair">{{ formatConnPair(server) }}</span>
-              </td>
-              <td>{{ formatBytes(server.net_in_speed) }}/s</td>
-              <td>{{ formatBytes(server.net_out_speed) }}/s</td>
-              <td class="update-time label-small">{{ getUpdateTime(server.last_updated) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div id="view-map" class="view-panel" :class="{ active: currentView === 'map' }">
-      <div class="map-wrapper">
-        <div ref="mapContainer" id="map-container"></div>
-      </div>
-    </div>
-    </template>
-
-    <div v-if="!isLoading && sitesRemaining > 0" class="loading-more">
-      <div class="loading-spinner-small"></div>
-      <span>Loading remaining sites... ({{ sitesRemaining }})</span>
-    </div>
-
-    <div v-if="hasCorsError" class="modal-overlay active">
-      <div class="modal-dialog">
-        <div class="modal-header">
-          <div class="modal-title">$ cors --error</div>
-          <button class="modal-close" @click="hasCorsError = null">✕</button>
-        </div>
-        <div v-for="site in hasCorsError" :key="site" class="danger-box mb-4">
-          <div class="flex-center-gap-sm">
-            <span class="danger-label">❌ {{ site }} {{ trans.corsBlocked }}</span>
-          </div>
-        </div>
-        <div class="modal-footer flex-justify-end">
-          <button @click="hasCorsError = null" class="btn">OK</button>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="financeModalOpen" class="modal-overlay active" @click.self="financeModalOpen = false">
-      <div class="modal-dialog finance-modal-dialog">
-        <div class="modal-header">
-          <div class="modal-title">$ finance --summary</div>
-          <button class="modal-close" @click="financeModalOpen = false">✕</button>
-        </div>
-
-        <div class="finance-summary-grid">
-          <div v-for="item in financeSummaryItems" :key="item.label" class="finance-summary-card">
-            <div class="finance-summary-label">{{ item.label }}</div>
-            <div class="finance-summary-value">
-              <span class="finance-summary-symbol">{{ item.symbol }}</span>{{ item.value }}
-            </div>
-          </div>
-        </div>
-
-        <div class="finance-rate-toolbar">
-          <div>
-            <div class="finance-section-label">{{ trans.todayExchangeRates }}</div>
-            <div class="finance-source-text">{{ trans.exchangeRateSource }}: {{ financeRateSourceText }}</div>
-          </div>
-          <label class="finance-currency-picker">
-            <span>{{ trans.exchangeRateBase }}</span>
-            <select :value="financeCurrency" class="form-select" @change="setFinanceCurrency">
-              <option v-for="currency in financeRateCurrencies" :key="currency" :value="currency">
-                {{ currency }}
-              </option>
+        <div class="finance-tools">
+          <span>{{ trans.exchangeRateSource }} · {{ rateSource }}</span>
+          <label>
+            {{ trans.exchangeRateBase }}
+            <select :value="financeCurrency" @change="handleCurrencyChange($event.target.value)">
+              <option v-for="code in SUPPORTED_FINANCE_CURRENCIES" :key="code" :value="code">{{ code }}</option>
             </select>
           </label>
         </div>
-
-        <div class="finance-rate-grid">
-          <div v-for="row in exchangeRateRows" :key="row.currency" class="finance-rate-row">
-            <span>{{ row.currency }}</span>
-            <b>{{ row.targetSymbol }}{{ row.rate }}</b>
-          </div>
+        <div class="finance-rates">
+          <span v-for="row in exchangeRateRows" :key="row.code">{{ row.code }} <b>{{ row.rate }}</b></span>
         </div>
-
-        <div class="finance-modal-meta">
-          <span>{{ trans.configuredPrices }}: {{ financeSummary.configuredCount }}</span>
-          <span>{{ trans.expired }}: {{ financeSummary.expiredCount }}</span>
-          <span>{{ trans.financeMissingExpire }}: {{ financeSummary.missingExpireCount }}</span>
-        </div>
-
-        <div class="modal-footer flex-justify-end">
-          <button @click="financeModalOpen = false" class="btn">OK</button>
+        <div class="finance-meta">
+          <span>{{ trans.configuredPrices }} {{ financeSummary.configuredCount }}</span>
+          <span>{{ trans.expired }} {{ financeSummary.expiredCount }}</span>
+          <span>{{ trans.financeMissingExpire }} {{ financeSummary.missingExpireCount }}</span>
         </div>
       </div>
-    </div>
-
+    </dialog>
+    <dialog ref="corsDialog" class="surface dashboard-modal" aria-labelledby="cors-heading" @click.self="corsDialog?.close()">
+      <div class="dialog-content">
+        <header>
+          <h2 id="cors-heading">{{ isZh ? '跨域访问受限' : 'Cross-origin access blocked' }}</h2>
+          <button type="button" class="dismiss" :aria-label="trans.close" @click="corsDialog?.close()">×</button>
+        </header>
+        <p v-for="site in corsErrorSites" :key="site">{{ site }} {{ trans.corsBlocked }}</p>
+      </div>
+    </dialog>
     <LiveConnectionTimeoutModal
-      :show="showLiveTimeoutModal"
-      :trans="trans"
-      @close="closeLiveConnection"
-      @continue="continueLiveConnection"
+      :show="showLiveTimeoutModal" :trans="trans"
+      @close="closeLiveConnection" @continue="continueLiveConnection"
     />
-
     <Footer />
   </div>
 </template>
 
-<script setup>
-import { ref, computed, inject, nextTick, onMounted, onUnmounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import TerminalHeader from '../components/TerminalHeader.vue'
-import ServerBarCard from '../components/ServerBarCard.vue'
-import ServerRingCard from '../components/ServerRingCard.vue'
-import Footer from '../components/Footer.vue'
-import OsIcon from '../components/OsIcon.vue'
-import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
-import { fetchConfig, fetchServersAll, fetchServersAllWithProgress, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
-import { calcTrafficUsagePercent, getUsageColor } from '../composables/useServerCardData'
-import { getTitle, hasMultipleApiBases, getApiBases, getPublicAssetUrl } from '../utils/config'
-import { currentLang, useTranslation } from '../utils/i18n.js'
-import { TIME, DEFAULT_SITE_TITLE, STORAGE, LATENCY_WINDOW } from '../utils/constants'
-import { normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js'
-import { normalizeDashboardView, normalizeDisplayMode, resolveDisplayMode } from '../utils/displayMode.js'
-import { getPlaybackElapsedMs, resolvePlaybackCursor } from '../utils/playback.js'
-import { getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from '../utils/themeOptions.js'
-import {
-  CURRENCY_SYMBOLS,
-  DEFAULT_EXCHANGE_RATES,
-  DISPLAY_FINANCE_CURRENCIES,
-  calculateFinanceSummary,
-  convertCnyAmount,
-  formatFinanceAmount,
-  getDailyExchangeRates,
-  getStoredFinanceCurrency,
-  normalizeFinanceCurrency,
-  setStoredFinanceCurrency
-} from '../utils/finance.js'
+<script>
+// 独立挂载且未注入配置时，路由往返也只请求一次。
+let fallbackConfigPromise
+</script>
 
-const servers = ref([])
-const stats = ref({ total: '-', online: 0, offline: 0, globalNetRx: 0, globalNetTx: 0, globalSpeedIn: 0, globalSpeedOut: 0 })
-const unknownStats = ref(0)
+<script setup>
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import GlassNavbar from '../components/GlassNavbar.vue'
+import ServerCard from '../components/ServerCard.vue'
+import ServerCompactCard from '../components/ServerCompactCard.vue'
+import ServerTable from '../components/ServerTable.vue'
+import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
+import Footer from '../components/Footer.vue'
+import {
+  DEFAULT_SERVER_CARD_CONFIG, filterAndSortServers, mergeServerIncremental,
+  normalizeGlassDashboardView, resolveDashboardThemeOptions, serverFilterKey
+} from '../composables/useServerCardData.js'
+import {
+  createLiveSocket, fetchConfig, fetchServersAll, fetchServersAllWithProgress,
+  formatBytes, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes
+} from '../utils/api.js'
+import { getApiBases, getPublicAssetUrl, getTitle, hasConfiguredApiBase } from '../utils/config.js'
+import { ADMIN_ENTRY_URL } from '../router/adminEntryUrl.js'
+import { DEFAULT_SITE_TITLE, STORAGE } from '../utils/constants.js'
+import { currentLang, useTranslation } from '../utils/i18n.js'
+import {
+  DEFAULT_EXCHANGE_RATES, DISPLAY_FINANCE_CURRENCIES, SUPPORTED_FINANCE_CURRENCIES,
+  calculateFinanceSummary, convertCnyAmount, formatFinanceAmount, getDailyExchangeRates,
+  normalizeFinanceCurrency, setStoredFinanceCurrency
+} from '../utils/finance.js'
+import { getPlaybackElapsedMs, resolvePlaybackCursor } from '../utils/playback.js'
+import { formatDateTime, normalizeTimestamp } from '../utils/time.js'
+
 const appConfig = inject('appConfig', null)
-const sysConfig = ref({
-  show_price: true,
-  show_expire: true,
-  show_tf: true,
-  show_three_net_details: true,
-  custom_ct_name: appConfig?.custom_ct_name || '电信',
-  custom_cu_name: appConfig?.custom_cu_name || '联通',
-  custom_cm_name: appConfig?.custom_cm_name || '移动',
-  custom_bd_name: appConfig?.custom_bd_name || 'BGP',
-  node_1_name: appConfig?.node_1_name || 'Node 1',
-  node_2_name: appConfig?.node_2_name || 'Node 2',
-  node_3_name: appConfig?.node_3_name || 'Node 3',
-  node_4_name: appConfig?.node_4_name || 'Node 4',
-  frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(appConfig?.frontend_ws_timeout_minutes),
-  display_mode: 'bar',
-  site_title: DEFAULT_SITE_TITLE,
-  theme_options: normalizeThemeOptions(appConfig?.theme_options),
-  latency_window: appConfig?.latency_window || {
-    points: LATENCY_WINDOW.POINTS,
-    hours: LATENCY_WINDOW.HOURS
-  }
-})
-const regionStats = ref({})
-const currentView = ref('bar')
-const currentFilter = ref('all')
-const filterWrap = ref(null)
-const filterMeasure = ref(null)
-const filterMoreMeasure = ref(null)
-const filterVisibleCount = ref(Number.POSITIVE_INFINITY)
-const filterMoreOpen = ref(false)
-const mapInitialized = ref(false)
-const liveConnected = ref(false)
+const adminHref = hasConfiguredApiBase() ? '/#/admin' : ADMIN_ENTRY_URL
+const bases = getApiBases()
+const multiSite = bases.length > 1
+const trans = useTranslation()
+const isZh = computed(() => currentLang.value.startsWith('zh'))
+const now = ref(Date.now())
+const clock = computed(() => formatDateTime(now.value).slice(-8))
+const servers = ref([])
 const isLoading = ref(true)
-const sitesRemaining = ref(0)
-const hasCorsError = ref(null)
-const financeModalOpen = ref(false)
-const showLiveTimeoutModal = ref(false)
-const financeCurrency = ref('CNY')
+const sysConfig = ref({ ...DEFAULT_SERVER_CARD_CONFIG, ...appConfig })
+const dashboardThemeOptions = computed(() => ({
+  ...sysConfig.value.theme_options,
+  ...resolveDashboardThemeOptions(sysConfig.value.theme_options, sysConfig.value.display_mode)
+}))
+const handleThemeOptionsChanged = event => {
+  sysConfig.value = {
+    ...sysConfig.value,
+    theme_options: event?.detail && typeof event.detail === 'object' ? event.detail : {}
+  }
+}
+
+function readPreference(key) {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
+const desktop = ref(window.innerWidth >= 768)
+const updateWidth = () => { desktop.value = window.innerWidth >= 768 }
+const savedView = ref(normalizeGlassDashboardView(readPreference(STORAGE.VIEW_PREFERENCE), null))
+const currentView = computed(() => savedView.value || (desktop.value
+  ? dashboardThemeOptions.value.desktop_default_view : dashboardThemeOptions.value.mobile_default_view))
+function switchView(view) {
+  savedView.value = normalizeGlassDashboardView(view, currentView.value)
+  try { localStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView.value) } catch { /* 本页仍可切换 */ }
+}
+
+const savedCurrency = ref(readPreference('cfsm_finance_currency_v1'))
+const financeCurrency = computed(() => savedCurrency.value
+  ? normalizeFinanceCurrency(savedCurrency.value) : dashboardThemeOptions.value.default_currency)
+function handleCurrencyChange(currency) {
+  savedCurrency.value = normalizeFinanceCurrency(currency)
+  setStoredFinanceCurrency(savedCurrency.value)
+}
+function handleGuestPreferencesChanged({ detail }) {
+  savedView.value = normalizeGlassDashboardView(detail?.view ?? readPreference(STORAGE.VIEW_PREFERENCE), null)
+  savedCurrency.value = detail?.currency ?? readPreference('cfsm_finance_currency_v1')
+}
+
 const exchangeRates = ref(DEFAULT_EXCHANGE_RATES)
 const exchangeRateSource = ref('default')
-const now = ref(Date.now())
-const router = useRouter()
-
-const trans = useTranslation()
-const financeRateCurrencies = DISPLAY_FINANCE_CURRENCIES
-const isMikusTheme = computed(() => isMikusThemeEnabled(sysConfig.value.theme_options))
-
-const mikusAsset = (filename) => getMikusAssetUrl(filename)
-
-watch(isMikusTheme, (enabled) => {
-  setMikusThemeClass(enabled)
-}, { immediate: true })
-
-const financeSummary = computed(() => calculateFinanceSummary(servers.value, exchangeRates.value, now.value))
-const formattedRemainingValue = computed(() => formatFinanceMetric(financeSummary.value.remainingValueCNY))
-const formattedTotalValue = computed(() => formatFinanceMetric(financeSummary.value.totalValueCNY))
-const formattedMonthlyAverageCost = computed(() => formatFinanceMetric(financeSummary.value.monthlyAverageCostCNY))
-
-const createFinanceSummaryItem = (label, metric) => ({
-  label,
-  symbol: metric.symbol,
-  value: metric.value
-})
-
-const financeSummaryItems = computed(() => [
-  createFinanceSummaryItem(trans.value.totalValue, formattedTotalValue.value),
-  createFinanceSummaryItem(trans.value.remainingValue, formattedRemainingValue.value),
-  createFinanceSummaryItem(trans.value.monthlyAverageCost, formattedMonthlyAverageCost.value)
-])
-
-const exchangeRateRows = computed(() => {
-  const baseRate = exchangeRates.value[financeCurrency.value] || DEFAULT_EXCHANGE_RATES[financeCurrency.value] || 1
-  return financeRateCurrencies.map(currency => {
-    const targetRate = exchangeRates.value[currency] || DEFAULT_EXCHANGE_RATES[currency] || 1
-    const rate = targetRate / baseRate
-    return {
-      currency,
-      targetSymbol: CURRENCY_SYMBOLS[currency] || '',
-      rate: new Intl.NumberFormat('zh-CN', {
-        maximumFractionDigits: 6,
-        minimumFractionDigits: 6
-      }).format(rate)
-    }
-  })
-})
-
-const financeRateSourceText = computed(() => {
-  const sourceText = {
-    network: trans.value.financeRateNetwork,
-    cache: trans.value.financeRateCache,
-    'stale-cache': trans.value.financeRateStaleCache,
-    default: trans.value.financeRateDefault
-  }
-  return sourceText[exchangeRateSource.value] || sourceText.default
-})
-
-const formatFinanceMetric = (amountCNY) => {
-  return formatFinanceAmount(convertCnyAmount(amountCNY, financeCurrency.value, exchangeRates.value), financeCurrency.value)
-}
-
-const setFinanceCurrency = (event) => {
-  const currency = normalizeFinanceCurrency(event?.target?.value)
-  financeCurrency.value = currency
-  setStoredFinanceCurrency(currency)
-}
-
-const loadFinanceRates = async () => {
+let financeRatesRequested = false
+async function loadFinanceRates() {
   try {
     const { rates, source } = await getDailyExchangeRates()
+    if (!mounted) return
     exchangeRates.value = rates
     exchangeRateSource.value = source
-  } catch (e) {
-    console.log('[INFO] Finance rates fallback:', e)
+  } catch {
+    if (!mounted) return
     exchangeRates.value = DEFAULT_EXCHANGE_RATES
     exchangeRateSource.value = 'default'
   }
 }
-
-const filterOptions = computed(() => {
-  const normalizedStats = {}
-  for (const code in regionStats.value) {
-    const lower = code.toLowerCase()
-    if (lower === 'xx') continue
-    normalizedStats[lower] = regionStats.value[code]
+const rateSource = computed(() => {
+  switch (exchangeRateSource.value) {
+    case 'network': return trans.value.financeRateNetwork
+    case 'cache': return trans.value.financeRateCache
+    case 'stale-cache': return trans.value.financeRateStaleCache
+    default: return trans.value.financeRateDefault
   }
-  const sortedRegionStats = Object.fromEntries(
-    Object.entries(normalizedStats).sort(([codeA, countA], [codeB, countB]) => {
-      if (countB !== countA) return countB - countA
-      return codeA.localeCompare(codeB)
-    })
-  )
-  const opts = { ...sortedRegionStats }
-  if (unknownStats.value > 0) opts.unknown = unknownStats.value
-  return opts
 })
-
-const getFilterLabel = (code) => {
-  if (code === 'unknown') return '?'
-  return code.toUpperCase()
-}
-
-const filterOptionEntries = computed(() => Object.entries(filterOptions.value).map(([code, count]) => ({
-  code,
-  count,
-  label: getFilterLabel(code),
-  flagCode: code !== 'all' && code !== 'unknown' ? getFlagRegionCode(code) : ''
+const financeSummary = computed(() => calculateFinanceSummary(servers.value, exchangeRates.value, now.value))
+const formatMoney = cny => formatFinanceAmount(convertCnyAmount(cny, financeCurrency.value, exchangeRates.value), financeCurrency.value)
+const remainingValue = computed(() => formatMoney(financeSummary.value.remainingValueCNY))
+const financeItems = computed(() => [
+  { label: trans.value.totalValue, amount: formatMoney(financeSummary.value.totalValueCNY) },
+  { label: trans.value.remainingValue, amount: remainingValue.value },
+  { label: trans.value.monthlyAverageCost, amount: formatMoney(financeSummary.value.monthlyAverageCostCNY) }
+])
+const exchangeRateRows = computed(() => DISPLAY_FINANCE_CURRENCIES.map(code => ({
+  code, rate: (exchangeRates.value[code] / exchangeRates.value[financeCurrency.value]).toFixed(6)
 })))
-
-const filterMoreLabel = computed(() => trans.value.filterMore)
-const visibleFilterOptions = computed(() => filterOptionEntries.value.slice(0, filterVisibleCount.value))
-const overflowFilterOptions = computed(() => filterOptionEntries.value.slice(filterVisibleCount.value))
-const isOverflowFilterActive = computed(() => overflowFilterOptions.value.some(item => item.code === currentFilter.value))
-
-let filterResizeObserver = null
-let filterMeasureTimer = null
-
-const getFilterMaxRows = () => window.matchMedia('(max-width: 768px)').matches ? 2 : 1
-
-const getWrappedRowCount = (widths, wrapWidth, gap) => {
-  if (widths.length === 0) return 0
-
-  let rows = 1
-  let rowWidth = 0
-
-  for (const width of widths) {
-    const nextWidth = rowWidth > 0 ? rowWidth + gap + width : width
-    if (nextWidth <= wrapWidth || rowWidth === 0) {
-      rowWidth = nextWidth
-    } else {
-      rows += 1
-      rowWidth = width
-    }
-  }
-
-  return rows
+const financeOpen = ref(false)
+const financeDialog = ref(null)
+const corsDialog = ref(null)
+const corsErrorSites = ref([])
+async function openFinance() {
+  financeOpen.value = true
+  await nextTick()
+  financeDialog.value?.showModal()
 }
 
-const updateFilterVisibleCount = () => {
-  const entries = filterOptionEntries.value
-  const wrapEl = filterWrap.value
-  const measureEl = filterMeasure.value
-  if (!wrapEl || !measureEl || entries.length === 0) {
-    filterVisibleCount.value = entries.length
-    return
-  }
-
-  const wrapWidth = wrapEl.clientWidth
-  const itemEls = Array.from(measureEl.querySelectorAll('.filter-measure-tag'))
-  if (wrapWidth <= 0 || itemEls.length === 0) return
-
-  const gap = Number.parseFloat(window.getComputedStyle(measureEl).columnGap) || 0
-  const itemWidths = itemEls.map(el => el.offsetWidth)
-  const maxRows = getFilterMaxRows()
-
-  if (getWrappedRowCount(itemWidths, wrapWidth, gap) <= maxRows) {
-    filterVisibleCount.value = entries.length
-    filterMoreOpen.value = false
-    return
-  }
-
-  const moreWidth = filterMoreMeasure.value?.offsetWidth || 70
-  let visibleCount = 0
-
-  for (let index = 0; index < itemWidths.length; index += 1) {
-    const nextVisibleCount = index + 1
-    const testWidths = [...itemWidths.slice(0, nextVisibleCount), moreWidth]
-    if (getWrappedRowCount(testWidths, wrapWidth, gap) > maxRows) break
-    visibleCount = nextVisibleCount
-  }
-
-  filterVisibleCount.value = Math.max(1, Math.min(visibleCount, entries.length - 1))
-}
-
-const scheduleFilterMeasurement = () => {
-  if (filterMeasureTimer) clearTimeout(filterMeasureTimer)
-  filterMeasureTimer = setTimeout(async () => {
-    filterMeasureTimer = null
-    await nextTick()
-    updateFilterVisibleCount()
-  }, 0)
-}
-
-const toggleFilterMore = () => {
-  filterMoreOpen.value = !filterMoreOpen.value
-}
-
-const closeFilterMoreOnOutsideClick = (event) => {
-  if (!filterWrap.value?.contains(event.target)) filterMoreOpen.value = false
-}
-
-watch(
-  () => filterOptionEntries.value.map(item => `${item.code}:${item.count}:${item.label}`).join('|'),
-  scheduleFilterMeasurement,
-  { flush: 'post' }
-)
-
-watch(filterMoreLabel, scheduleFilterMeasurement, { flush: 'post' })
-
-const filteredServers = computed(() => {
-  if (currentFilter.value === 'all') return servers.value
-  if (currentFilter.value === 'unknown') return servers.value.filter(s => !s.region)
-  return servers.value.filter(s => (s.region || 'xx').toLowerCase() === currentFilter.value)
-})
-
-const groupedServers = computed(() => {
-  const groups = {}
-  const order = []
-  filteredServers.value.forEach(server => {
-    const groupName = server.server_group || 'Default'
-    if (!groups[groupName]) {
-      groups[groupName] = []
-      order.push(groupName)
-    }
-    groups[groupName].push(server)
-  })
-  return order.map(name => ({ name, servers: groups[name] }))
-})
-
-const isCardView = computed(() => currentView.value === 'bar' || currentView.value === 'ring')
-const currentCardComponent = computed(() => currentView.value === 'ring' ? ServerRingCard : ServerBarCard)
-
-const switchView = (viewName) => {
-  const normalizedView = normalizeDashboardView(viewName, sysConfig.value.display_mode)
-  currentView.value = normalizedView
-  localStorage.setItem(STORAGE.VIEW_PREFERENCE, normalizedView)
-  if (normalizedView === 'map' && !mapInitialized.value) {
-    initMap()
-    mapInitialized.value = true
-  } else if (normalizedView === 'map' && window.myMap) {
-    setTimeout(() => window.myMap.invalidateSize(), 100)
-  }
-}
-
-const setFilter = (code) => {
-  const nextFilter = code.toLowerCase()
-  currentFilter.value = currentFilter.value === nextFilter ? 'all' : nextFilter
-  filterMoreOpen.value = false
-}
-
-const getStatusColor = (server) => {
-  return isServerOnline(server) ? 'var(--accent-green)' : 'var(--accent-red)'
-}
-
-const formatConnCount = (value) => {
-  const number = Number.parseInt(value, 10)
-  if (!Number.isFinite(number) || number < 0) return '0'
-  return number.toLocaleString('en-US')
-}
-
-const formatConnPair = (server) => `${formatConnCount(server.tcp_conn)} / ${formatConnCount(server.udp_conn)}`
-
-const formatSystemOs = (value) => {
-  const raw = String(value || '').trim()
-  if (!raw) return 'N/A'
-  return raw
-    .replace(/\s+gnu\/linux(?=\s|$)/gi, '')
-    .replace(/\s+linux(?=\s|$)/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim() || raw
-}
-
-const getUpdateTime = (lastUpdated) => {
-  if (!lastUpdated) return '-'
-  const date = new Date(lastUpdated)
-  const diff = now.value - date.getTime()
-
-  const lang = currentLang.value
-  // 时间差为负或小于1秒时，显示0秒前
-  if (diff < 1000) {
-    return lang === 'zh' ? `0${trans.value.secondsAgo}` : `0 ${trans.value.secondsAgo}`
-  }
-
-  const seconds = Math.floor(diff / 1000)
-  const minutes = Math.floor(seconds / 60)
-  const hours = Math.floor(minutes / 60)
-  const days = Math.floor(hours / 24)
-
-  if (seconds < 60) {
-    return lang === 'zh' ? `${seconds}${trans.value.secondsAgo}` : `${seconds} ${trans.value.secondsAgo}`
-  } else if (minutes < 60) {
-    return lang === 'zh' ? `${minutes}${trans.value.minutesAgo}` : `${minutes} ${trans.value.minutesAgo}`
-  } else if (hours < 24) {
-    return lang === 'zh' ? `${hours}${trans.value.hoursAgo}` : `${hours} ${trans.value.hoursAgo}`
-  } else if (days < 30) {
-    return lang === 'zh' ? `${days}${trans.value.daysAgo}` : `${days} ${trans.value.daysAgo}`
-  } else {
-    return date.toLocaleString(undefined, { hour12: false })
-  }
-}
-
-const PLAYBACK_TICK_MS = 1000
-const MAX_BUFFER_SAMPLES_PER_SERVER = 600
-const playbackBuffers = new Map()
-
-const getServerReportTimestamp = (server, fallback = null) => {
-  return normalizeMetricTimestamp(server?.report_timestamp ?? server?.last_updated, fallback)
-}
-
-const getServerSampleTimestamp = (server) => {
-  return normalizeMetricTimestamp(server?.sample_timestamp ?? server?.timestamp ?? server?.last_updated, null)
-}
-
-const getServerDisplayTimestamp = (server) => {
-  return normalizeMetricTimestamp(server?.display_timestamp, null)
-}
-
-const resolveDisplayTimingFields = (server, displayTs = null, currentTs = Date.now()) => {
-  const reportTs = getServerReportTimestamp(server, null)
-  const sampleTs = getServerSampleTimestamp(server) || displayTs || reportTs
-  const ownTs = normalizeMetricTimestamp(displayTs, getServerDisplayTimestamp(server) || sampleTs || reportTs)
-  const fields = {
-    current_timestamp: currentTs
-  }
-  if (reportTs) {
-    fields.report_timestamp = reportTs
-    fields.last_updated = reportTs
-  }
-  if (sampleTs && ownTs) {
-    fields.sample_timestamp = sampleTs
-    fields.display_timestamp = ownTs
-    fields.sample_lag_seconds = Math.max(0, Math.floor((ownTs - sampleTs) / 1000))
-  }
-  return fields
-}
-
-const withDisplayTiming = (server, displayTs = null, currentTs = Date.now()) => ({
-  ...server,
-  ...resolveDisplayTimingFields(server, displayTs, currentTs)
-})
-
-// 每秒 tick 只原地更新计时字段，避免替换整个 server 对象导致所有卡片重算三网详情。
-const applyDisplayTimingInPlace = (server, displayTs = null, currentTs = Date.now()) => {
-  Object.assign(server, resolveDisplayTimingFields(server, displayTs, currentTs))
-  return server
-}
-
-const toLiveSample = (serverId, data, timestamp, reportTs) => {
-  if (!serverId || !data) return
-  const ts = normalizeMetricTimestamp(timestamp ?? data.sample_timestamp ?? data.last_updated ?? data.timestamp, null)
-  if (!ts) return null
-  return {
-    serverId,
-    ts,
-    data,
-    reportTs
-  }
-}
-
-const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = false, reportAgeMs = 0 } = {}) => {
-  if (!serverId || !Array.isArray(samples) || samples.length === 0) return
-
-  const normalized = samples
-    .map(sample => toLiveSample(serverId, sample.data, sample.ts, reportTs))
-    .filter(Boolean)
-    .sort((a, b) => a.ts - b.ts)
-
-  if (normalized.length === 0) return
-
-  const current = servers.value.find(s => s.id === serverId)
-  const currentTs = getServerSampleTimestamp(current)
-  const currentDisplayTs = getServerDisplayTimestamp(current)
-  const incoming = replayCachedReport
-    ? normalized
-    : normalized.filter(sample => !currentTs || sample.ts > currentTs)
-  if (incoming.length === 0) return
-
-  const playbackStartTs = resolvePlaybackCursor(incoming[0].ts, currentDisplayTs, {
-    replayCachedReport,
-    reportAgeMs
-  })
-  if (playbackStartTs === null) return
-
-  if (incoming.length === 1) {
-    playbackBuffers.delete(serverId)
-    const sample = incoming[0]
-    applyServerSample(serverId, sample.data, sample.ts, playbackStartTs, reportTs)
-    return
-  }
-
-  const unique = []
-  const seen = new Set()
-  for (const sample of incoming) {
-    if (seen.has(sample.ts)) continue
-    seen.add(sample.ts)
-    unique.push(sample)
-  }
-  playbackBuffers.set(serverId, unique.slice(-MAX_BUFFER_SAMPLES_PER_SERVER))
-  applyPlaybackSamplesForServer(serverId, playbackStartTs)
-}
-
-const queueLiveMessage = (msg, { replayCachedReport = false } = {}) => {
-  if (!msg || msg.type !== 'batchUpdate') return
-
-  const messageReportTs = normalizeMetricTimestamp(msg.ts, Date.now())
-
-  const updates = Array.isArray(msg.updates) ? msg.updates : []
-
-  for (const update of updates) {
-    if (!update || !update.serverId) continue
-    const samples = Array.isArray(update.samples) ? update.samples : []
-    const reportTs = normalizeMetricTimestamp(update.reportTs ?? update.report_timestamp, messageReportTs)
-    const reportAgeMs = replayCachedReport ? update.reportAgeMs : 0
-
-    const liveSamples = []
-    for (const sample of samples) {
-      if (!sample || typeof sample !== 'object') continue
-      const data = sample.data || sample.payload || sample.metrics
-      if (!data) continue
-      liveSamples.push({
-        ts: sample.ts ?? sample.timestamp ?? data.sample_timestamp ?? data.last_updated ?? data.timestamp ?? update.ts ?? msg.ts,
-        data
-      })
-    }
-    queueLiveSamples(update.serverId, liveSamples, reportTs, { replayCachedReport, reportAgeMs })
-  }
-}
-
-const replayLatestReportUpdates = (data) => {
-  const updates = Array.isArray(data?.latestReportUpdates) ? data.latestReportUpdates : []
-  if (updates.length === 0) return
-  queueLiveMessage({ type: 'batchUpdate', ts: Date.now(), updates }, { replayCachedReport: true })
-}
-
-const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null) => {
-  if (!serverId || !data) return
-  const idx = servers.value.findIndex(s => s.id === serverId)
-  const existing = idx >= 0 ? servers.value[idx] : null
-  const currentReportTs = getServerReportTimestamp(existing, null)
-  const nextReportTs = normalizeMetricTimestamp(reportTs, currentReportTs || now.value)
-  const merged = withDisplayTiming({
-    ...data,
-    id: serverId,
-    report_timestamp: nextReportTs,
-    last_updated: nextReportTs,
-    sample_timestamp: sampleTs,
-    timestamp: sampleTs
-  }, displayTs, now.value)
-
-  if (idx >= 0) {
-    servers.value[idx] = { ...servers.value[idx], ...merged }
-  } else {
-    servers.value.push({ ...merged, name: serverId })
-  }
-}
-
-const applyPlaybackSamplesForServer = (serverId, displayTs = null) => {
-  const samples = playbackBuffers.get(serverId)
-  if (!samples || samples.length === 0) return
-  const server = servers.value.find(s => s.id === serverId)
-  const ownTs = normalizeMetricTimestamp(displayTs, getServerDisplayTimestamp(server))
-  if (!ownTs) return
-
-  let selected = null
-  while (samples.length > 0 && samples[0].ts <= ownTs) {
-    selected = samples.shift()
-  }
-  if (selected) {
-    applyServerSample(serverId, selected.data, selected.ts, ownTs, selected.reportTs)
-  }
-  if (samples.length === 0) playbackBuffers.delete(serverId)
-}
-
-const applyPlaybackSamples = () => {
-  for (const serverId of Array.from(playbackBuffers.keys())) {
-    applyPlaybackSamplesForServer(serverId)
-  }
-}
-
-const advanceServerClocks = () => {
-  const currentTs = now.value
+const stats = computed(() => {
+  const total = servers.value.length
+  let online = 0, speedIn = 0, speedOut = 0, rx = 0, tx = 0
   for (const server of servers.value) {
-    const reportTs = getServerReportTimestamp(server, null)
-    const isOnline = reportTs && (currentTs - reportTs) < TIME.ONLINE_THRESHOLD_MS
-    const currentDisplayTs = getServerDisplayTimestamp(server) || getServerSampleTimestamp(server) || reportTs
-    const elapsedMs = getPlaybackElapsedMs(currentTs, server.current_timestamp, PLAYBACK_TICK_MS)
-    const nextDisplayTs = isOnline && currentDisplayTs ? currentDisplayTs + elapsedMs : currentDisplayTs
-    applyDisplayTimingInPlace(server, nextDisplayTs, currentTs)
-  }
-  applyPlaybackSamples()
-}
-
-const recomputeStats = (currentTs = Date.now()) => {
-  const list = servers.value || []
-  let online = 0
-  let speedIn = 0, speedOut = 0, netRx = 0, netTx = 0
-  const regionCounts = {}
-  let unknownCount = 0
-  for (const s of list) {
-    const ts = new Date(s.last_updated || 0).getTime()
-    const isOnline = ts && (currentTs - ts) < TIME.ONLINE_THRESHOLD_MS
-    if (isOnline) {
+    if (isServerOnline(server, now.value)) {
       online++
-      speedIn += parseFloat(s.net_in_speed) || 0
-      speedOut += parseFloat(s.net_out_speed) || 0
+      speedIn += Number(server.net_in_speed) || 0
+      speedOut += Number(server.net_out_speed) || 0
     }
-    netRx += parseFloat(s.net_rx) || 0
-    netTx += parseFloat(s.net_tx) || 0
-    if (s.region) {
-      const key = String(s.region).toUpperCase()
-      regionCounts[key] = (regionCounts[key] || 0) + 1
-    } else {
-      unknownCount++
-    }
+    rx += Number(server.net_rx) || 0
+    tx += Number(server.net_tx) || 0
   }
-  stats.value = {
-    total: list.length,
-    online,
-    offline: list.length - online,
-    globalNetRx: netRx,
-    globalNetTx: netTx,
-    globalSpeedIn: speedIn,
-    globalSpeedOut: speedOut
+  return { online, offline: total - online, total, speedIn, speedOut, rx, tx }
+})
+const offlineCountText = computed(() => {
+  const label = trans.value.overviewOfflineCount || trans.value.offline || (isZh.value ? '离线' : 'Offline')
+  return label.includes('{count}') ? label.replace('{count}', stats.value.offline) : `${label} ${stats.value.offline}`
+})
+
+const searchQuery = ref('')
+const sortBy = ref('default')
+const filterDimension = ref('group')
+const currentFilter = ref('all')
+const dimensions = computed(() => [
+  { key: 'group', label: trans.value.filterByGroup || (isZh.value ? '按分组' : 'By group') },
+  { key: 'region', label: trans.value.filterByRegion || (isZh.value ? '按地区' : 'By region') }
+])
+function setDimension(dimension) {
+  if (filterDimension.value === dimension) return
+  filterDimension.value = dimension
+  currentFilter.value = 'all'
+}
+const groupLabel = key => key === 'ungrouped'
+  ? trans.value.filterUngrouped || (isZh.value ? '未分组' : 'Ungrouped') : key
+const filterOptions = computed(() => {
+  const counts = new Map()
+  const byRegion = filterDimension.value === 'region'
+  for (const server of servers.value) {
+    const key = serverFilterKey(server, filterDimension.value)
+    counts.set(key, (counts.get(key) || 0) + 1)
   }
-  regionStats.value = regionCounts
-  unknownStats.value = unknownCount
-}
-
-const runDashboardTick = () => {
-  now.value = Date.now()
-  advanceServerClocks()
-  recomputeStats(now.value)
-  if (currentView.value === 'map') drawMarkers()
-}
-
-const mergeServersIntoList = (rawServers) => {
-  const existingById = new Map(servers.value.map(s => [s.id, s]))
-  return rawServers.map(s => {
-    const prev = existingById.get(s.id)
-    const sampleTs = normalizeMetricTimestamp(s.sample_timestamp ?? s.timestamp ?? s.last_updated, getServerSampleTimestamp(prev))
-    const reportTs = normalizeMetricTimestamp(s.report_timestamp ?? s.last_updated, getServerReportTimestamp(prev, null))
-    return withDisplayTiming({ ...prev, ...s, sample_timestamp: sampleTs, report_timestamp: reportTs }, sampleTs, now.value)
+  const options = [{ key: 'all', label: trans.value.filterAll || (isZh.value ? '全部' : 'All'), count: servers.value.length }]
+  const lastKey = byRegion ? 'unknown' : 'ungrouped'
+  const entries = [...counts].sort(([a, countA], [b, countB]) => {
+    if (a === lastKey || b === lastKey) return Number(a === lastKey) - Number(b === lastKey)
+    return byRegion ? countB - countA || a.localeCompare(b) : 0
   })
-}
-
-const loadDashboardConfig = async () => {
-  try {
-    const localTitle = String(getTitle() || '').trim()
-    const config = appConfig || await fetchConfig()
-    const siteTitle = String(config?.site_title || '').trim()
-    sysConfig.value = {
-      ...sysConfig.value,
-      site_title: hasMultipleApiBases() && localTitle ? localTitle : (siteTitle || sysConfig.value.site_title),
-      display_mode: resolveDisplayMode(config),
-      frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(config?.frontend_ws_timeout_minutes),
-      theme_options: normalizeThemeOptions(config?.theme_options),
-      latency_window: config?.latency_window || sysConfig.value.latency_window
-    }
-  } catch (e) {
-    console.log('[INFO] Dashboard config pending...', e)
+  for (const [key, count] of entries) {
+    const label = byRegion ? (key === 'unknown' ? (isZh.value ? '未知' : 'Unknown') : key.toUpperCase()) : groupLabel(key)
+    const flag = byRegion && /^[a-z]{2}$/.test(key) ? getPublicAssetUrl(`flags/${getFlagRegionCode(key)}.svg`) : ''
+    options.push({ key, label, count, flag })
   }
+  return options
+})
+watch(filterOptions, options => {
+  if (!options.some(item => item.key === currentFilter.value)) currentFilter.value = 'all'
+})
+const filteredServers = computed(() => filterAndSortServers(servers.value, {
+  searchQuery: searchQuery.value, filterDimension: filterDimension.value,
+  currentFilter: currentFilter.value, sortBy: sortBy.value, now: now.value
+}))
+const sections = computed(() => {
+  const flat = [{ key: 'all', servers: filteredServers.value }]
+  if (filterDimension.value !== 'group' || currentFilter.value !== 'all') return flat
+  const groups = new Map()
+  for (const server of filteredServers.value) {
+    const key = serverFilterKey(server, 'group')
+    if (!groups.has(key)) groups.set(key, { key, heading: groupLabel(key), servers: [] })
+    groups.get(key).servers.push(server)
+  }
+  return groups.size > 1 ? [...groups.values()] : flat
+})
+
+const apiIndexOf = server => multiSite ? bases.indexOf(server.source) : 0
+const serverKey = server => `${apiIndexOf(server)}:${server.id}`
+function getServerLink(server) {
+  const path = `/server/${encodeURIComponent(server.id)}`
+  return multiSite ? `${path}?apiIndex=${apiIndexOf(server)}` : path
+}
+function getServerLatencyLink(server) {
+  return getServerLink(server) + (multiSite ? '&' : '?') + 'focus=latency'
 }
 
-const refreshData = async () => {
-  const bases = getApiBases()
-  const isMultiSite = bases.length > 1
-  playbackBuffers.clear()
-
-  if (isMultiSite) {
-    sitesRemaining.value = bases.length
-    hasCorsError.value = null
-
-    try {
-      const data = await fetchServersAllWithProgress((data) => {
-        const rawServers = Array.isArray(data.servers)
-          ? data.servers
-          : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
-
-        servers.value = mergeServersIntoList(rawServers)
-        recomputeStats(now.value)
-
-        sysConfig.value = {
-          show_price: data.sysConfig?.show_price ?? true,
-          show_expire: data.sysConfig?.show_expire ?? true,
-          show_tf: data.sysConfig?.show_tf ?? true,
-          show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
-          custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
-          custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
-          custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
-          custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
-          node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
-          node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
-          node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
-          node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
-          frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
-          display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
-          site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
-          theme_options: sysConfig.value.theme_options,
-          latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
-        }
-
-        if (data.corsErrorSites?.length && !hasCorsError.value) hasCorsError.value = [...data.corsErrorSites]
-        if (isLoading.value) isLoading.value = false
-        drawMarkers()
-        sitesRemaining.value = Math.max(0, sitesRemaining.value - 1)
+// WS 回调只写普通内存。不同站点可以有相同的 serverId。
+const playbackBuffers = new Map()
+const TICK_MS = 1000
+const MAX_BUFFER_SAMPLES = 600
+function queueUpdates(updates, apiIndex, messageTs, cached = false) {
+  if (!Array.isArray(updates)) return
+  const received = Date.now()
+  for (const update of updates) {
+    if (!update?.serverId || !Array.isArray(update.samples)) continue
+    const index = cached ? apiIndexOf(update) : apiIndex
+    const key = `${index}:${update.serverId}`
+    const reportTs = normalizeTimestamp(update.reportTs ?? update.report_timestamp, normalizeTimestamp(messageTs, received))
+    const samples = []
+    for (const sample of update.samples) {
+      if (!sample) continue
+      const data = sample.data || sample.payload || sample.metrics
+      if (!data || typeof data !== 'object') continue
+      const ts = normalizeTimestamp(sample.ts ?? sample.timestamp ?? data.sample_timestamp ??
+        data.last_updated ?? data.timestamp ?? update.ts, reportTs)
+      samples.push({ ts, reportTs, data })
+    }
+    if (!samples.length) continue
+    samples.sort((a, b) => a.ts - b.ts)
+    const buffer = playbackBuffers.get(key) || { samples: [], cursor: null }
+    if (buffer.cursor === null || cached || buffer.samples.length === 0) {
+      buffer.cursor = resolvePlaybackCursor(samples[0].ts, buffer.cursor, {
+        replayCachedReport: cached, reportAgeMs: update.reportAgeMs
       })
-      replayLatestReportUpdates(data)
-    } catch (e) {
-      console.log('[INFO] Multi-site refresh error:', e)
     }
-
-    isLoading.value = false
-    return
-  }
-
-  // Single-site fallback
-  try {
-    const data = await fetchServersAll()
-    if (!data) return
-
-    const rawServers = Array.isArray(data.servers)
-      ? data.servers
-      : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
-
-    servers.value = mergeServersIntoList(rawServers)
-    replayLatestReportUpdates(data)
-    recomputeStats(now.value)
-
-    sysConfig.value = {
-      show_price: data.sysConfig?.show_price ?? true,
-      show_expire: data.sysConfig?.show_expire ?? true,
-      show_tf: data.sysConfig?.show_tf ?? true,
-      show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
-      custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
-      custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
-      custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
-      custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
-      node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
-      node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
-      node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
-      node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
-      frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
-      display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
-      site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
-      theme_options: sysConfig.value.theme_options,
-      latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
-    }
-
-    drawMarkers()
-    isLoading.value = false
-  } catch (e) {
-    console.log('[INFO] Full refresh pending...', e)
-    isLoading.value = false
+    buffer.samples.push(...samples)
+    playbackBuffers.set(key, buffer)
   }
 }
 
-// -------------------------------------------------------------------------
-// 实时推送：
-//   - 订阅 "all"，收到任何服务器的更新都会合并对应 server 的指标
-// -------------------------------------------------------------------------
+function runDashboardTick() {
+  if (document.hidden) return
+  const current = Date.now()
+  const elapsed = getPlaybackElapsedMs(current, now.value, TICK_MS)
+  now.value = current
+  for (const server of servers.value) {
+    const key = serverKey(server)
+    const buffer = playbackBuffers.get(key)
+    if (!buffer) {
+      server.current_timestamp = current
+      continue
+    }
+
+    // 同一秒内所有增量依次叠加，跨秒样本留到下一帧；后台延迟时按实际时间追帧。
+    buffer.samples.sort((a, b) => a.ts - b.ts || a.reportTs - b.reportTs)
+    // 定时器轻微抖动时仍按整秒推进，避免 1001ms 的首帧吞掉下一秒的样本。
+    buffer.cursor += Math.max(1, Math.floor(elapsed / TICK_MS)) * TICK_MS
+    let count = 0
+    let patch = {}
+    for (const sample of buffer.samples) {
+      if (sample.ts >= buffer.cursor && buffer.samples.length - count <= MAX_BUFFER_SAMPLES) break
+      patch = mergeServerIncremental(patch, sample.data)
+      count++
+    }
+    if (count > 0) {
+      const last = buffer.samples[count - 1]
+      // 身份与主页历史窗口只取自该站的服务器列表。
+      const timing = {
+        id: server.id, source: server.source, ping: server.ping, loss: server.loss,
+        report_timestamp: last.reportTs, last_updated: last.reportTs,
+        timestamp: last.ts, sample_timestamp: last.ts, current_timestamp: current
+      }
+      Object.assign(server, mergeServerIncremental(server, patch, timing))
+      buffer.samples.splice(0, count)
+    } else {
+      server.current_timestamp = current
+    }
+    if (!buffer.samples.length) playbackBuffers.delete(key)
+  }
+}
+
+let mounted = false
+let configReady = false
+let refreshPromise = null
+let tickTimer
 let liveSockets = []
 let liveConnectionClosedByUser = false
-let themeObserver = null
-let timeUpdateInterval = null
+const showLiveTimeoutModal = ref(false)
+const canConnect = () => mounted && configReady && !document.hidden &&
+  !liveConnectionClosedByUser && !showLiveTimeoutModal.value
 
-const stopLiveSockets = () => {
-  if (liveSockets.length === 0) return
-  liveSockets.forEach(socket => {
-    if (socket) socket.close()
-  })
-  liveSockets = []
-  liveConnected.value = false
-}
-
-const startLiveSocket = () => {
-  if (typeof document !== 'undefined' && document.hidden) {
-    stopLiveSockets()
-    return
-  }
-
-  stopLiveSockets()
-  const bases = getApiBases()
-
-  // 按 source 分组，每个 apiBase 只传自己的 server IDs
-  const idsByIndex = new Map()
-  for (const s of servers.value) {
-    if (!s.id || !s.source) continue
-    const idx = bases.indexOf(s.source)
-    if (idx === -1) continue
-    if (!idsByIndex.has(idx)) idsByIndex.set(idx, [])
-    idsByIndex.get(idx).push(s.id)
-  }
-
-  // 如果没有配置多个 API bases，使用原来的单连接方式
-  if (bases.length === 0) {
-    const allIds = servers.value.map(s => s.id).filter(Boolean)
-    liveSockets = [createLiveSocket('all', {
-      replay: false,
-      timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
-      onTimeout: () => {
-        showLiveTimeoutModal.value = true
-      },
-      onStatus: ({ connected }) => {
-        liveConnected.value = !!connected
-      }
-    }, 0, allIds)]
-    return
-  }
-
-  // 为每个 API base 创建独立的 WebSocket 连接，跳过没有服务器的 base
-  liveSockets = bases.map((_, index) => {
-    const ids = idsByIndex.get(index)
-    if (!ids || ids.length === 0) return null
-    return createLiveSocket('all', {
-      replay: false,
-      timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: queueLiveMessage,
-      onTimeout: () => {
-        showLiveTimeoutModal.value = true
-      },
-      onStatus: ({ connected }) => {
-        const anyConnected = liveSockets.some(s => s && s.isConnected)
-        liveConnected.value = anyConnected
-      }
-    }, index, ids)
-  }).filter(Boolean)
-}
-
-const closeLiveConnection = () => {
-  showLiveTimeoutModal.value = false
-  liveConnectionClosedByUser = true
-  stopLiveSockets()
-}
-
-const continueLiveConnection = () => {
-  showLiveTimeoutModal.value = false
-  liveConnectionClosedByUser = false
-  if (liveSockets.length === 0) {
-    startLiveSocket()
-    return
-  }
-  liveSockets.forEach(socket => socket?.reconnect())
-}
-
-const handleVisibility = () => {
-  if (document.hidden) {
-    stopLiveSockets()
-  } else if (showLiveTimeoutModal.value || liveConnectionClosedByUser) {
-    return
-  } else if (liveSockets.length === 0) {
-    startLiveSocket()
-  } else {
-    liveSockets.forEach(socket => {
-      if (socket) socket.reconnect()
-    })
-  }
-}
-
-const initMap = () => {
-  if (!window.L) {
-    const script = document.createElement('script')
-    script.src = getPublicAssetUrl('files/leaflet.js')
-    script.onload = () => {
-      loadLeafletCSS()
-    }
-    document.head.appendChild(script)
-  } else {
-    loadLeafletCSS()
-  }
-}
-
-const loadLeafletCSS = () => {
-  const link = document.createElement('link')
-  link.rel = 'stylesheet'
-  link.href = getPublicAssetUrl('files/leaflet.css')
-  document.head.appendChild(link)
-  link.onload = () => {
-    createMap()
-  }
-}
-
-const isMobile = () => /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth < 768
-
-const createMap = () => {
-  const mobileView = isMobile()
-  window.myMap = window.L.map('map-container', {
-    zoomControl: false,
-    attributionControl: false,
-    minZoom: mobileView ? 1 : 1
-  }).setView(mobileView ? [35, 105] : [30, 10], mobileView ? 1 : 2)
-
-  window.L.control.zoom({ position: 'bottomright' }).addTo(window.myMap)
-
-  fetch(getPublicAssetUrl('files/world.zh.json'))
-    .then(res => res.json())
-    .then(worldGeoJson => {
-      window.worldGeoJson = worldGeoJson
-      drawMarkers()
-    })
-    .catch(e => console.error('[ERROR] Map load failed', e))
-}
-
-const regionCoords = {
-  'US': [37.09, -95.71], 'CN': [35.86, 104.19], 'JP': [36.20, 138.25], 'HK': [22.31, 114.16],
-  'SG': [1.35, 103.81], 'KR': [35.90, 127.76], 'DE': [51.16, 10.45], 'GB': [55.37, -3.43],
-  'NL': [52.13, 5.29], 'FR': [46.22, 2.21], 'CA': [56.13, -106.34], 'AU': [-25.27, 133.77],
-  'IN': [20.59, 78.96], 'BR': [-14.23, -51.92], 'RU': [61.52, 105.31], 'ZA': [-30.55, 22.93],
-  'TW': [23.69, 120.96], 'IT': [41.87, 12.56], 'SE': [60.12, 18.64], 'CH': [46.81, 8.22],
-  'ES': [40.46, -3.74], 'PL': [51.91, 19.14], 'FI': [61.92, 25.74], 'NO': [60.47, 8.46],
-  'DK': [56.26, 9.50], 'IE': [53.14, -7.69], 'AT': [47.51, 14.55], 'TR': [38.96, 35.24],
-  'AE': [23.42, 53.84], 'MY': [4.21, 101.97], 'TH': [15.87, 100.99], 'VN': [14.05, 108.27],
-  'PH': [12.87, 121.77], 'ID': [-0.78, 113.92]
-}
-
-let markersLayer, geoJsonLayer, currentMapDataStr = ""
-
-const getThemeColors = () => {
-  const isLight = document.body.classList.contains('light')
-  return {
-    bgPrimary: isLight ? '#0a0e14' : '#0a0e14',
-    bgSecondary: isLight ? '#e8e8e0' : '#12171f',
-    borderColor: isLight ? '#1e2a3a' : '#1e2a3a',
-    accentGreen: isLight ? '#00d4aa' : '#00d4aa',
-    colorBlack: isLight ? '#000' : '#000',
-    colorWhite: isLight ? '#fff' : '#fff'
-  }
-}
-
-const drawMarkers = () => {
-  if (!window.myMap || !window.worldGeoJson) return
-
-  const newDataStr = JSON.stringify(regionStats.value)
-  if (currentMapDataStr === newDataStr) return
-  currentMapDataStr = newDataStr
-
-  if (geoJsonLayer) window.myMap.removeLayer(geoJsonLayer)
-  if (markersLayer) markersLayer.clearLayers()
-  else markersLayer = window.L.layerGroup().addTo(window.myMap)
-
-  const colors = getThemeColors()
-  const activeIso2 = {}
-  for (const code in regionStats.value) {
-    const upperCode = code.toUpperCase()
-    activeIso2[upperCode] = true
-    if (upperCode === 'HK' || upperCode === 'TW' || upperCode === 'MO') {
-      activeIso2['CN'] = true
-    }
-  }
-
-  geoJsonLayer = window.L.geoJSON(window.worldGeoJson, {
-    style: function(feature) {
-      const isActive = activeIso2[feature.properties.iso_a2]
-      return {
-        fillColor: isActive ? colors.accentGreen : colors.borderColor,
-        weight: 1,
-        opacity: 0.8,
-        color: colors.bgPrimary,
-        fillOpacity: isActive ? 0.4 : 0.2
-      }
-    }
-  }).addTo(window.myMap)
-
-  for (const [code, count] of Object.entries(regionStats.value)) {
-    const upperCode = code.toUpperCase()
-    if (regionCoords[upperCode]) {
-      const icon = window.L.divIcon({
-        className: 'custom-map-marker',
-        html: `<div style="background:${colors.accentGreen}; color:${colors.colorBlack}; border-radius:50%; width:22px; height:22px; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold; border:2px solid ${colors.bgPrimary}; box-shadow:0 0 10px ${colors.accentGreen}80; font-family:JetBrains Mono,monospace;">${count}</div>`,
-        iconSize: [22,22]
-      })
-      window.L.marker(regionCoords[upperCode], {icon: icon}).addTo(markersLayer)
-    }
-  }
-}
-
-const getServerLink = (server) => {
-  const bases = getApiBases()
-  if (bases.length === 0) return `/server/${server.id}`
-  
-  const apiIndex = bases.indexOf(server.source)
-  if (apiIndex === -1 || apiIndex === 0) return `/server/${server.id}`
-  
-  return `/server/${server.id}?apiIndex=${apiIndex}`
-}
-
-const goToServer = (server) => {
-  router.push(getServerLink(server))
-}
-
-const handleThemeOptionsChanged = (event) => {
+function applySnapshot(data) {
+  if (!mounted || !data) return
+  const serverConfig = data.sysConfig || {}
   sysConfig.value = {
     ...sysConfig.value,
-    theme_options: normalizeThemeOptions(event.detail)
+    ...serverConfig,
+    site_title: sysConfig.value.site_title || serverConfig.site_title || DEFAULT_SITE_TITLE,
+    theme_options: sysConfig.value.theme_options,
+    frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes
   }
+  const raw = Array.isArray(data.servers) ? data.servers
+    : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
+  const current = Date.now()
+  now.value = current
+  servers.value = raw.map(server => ({
+    ...server, current_timestamp: current,
+    report_timestamp: normalizeTimestamp(server.report_timestamp ?? server.last_updated)
+  }))
+  isLoading.value = false
+}
+
+async function loadServers() {
+  playbackBuffers.clear()
+  const initial = isLoading.value
+  try {
+    const data = multiSite
+      ? await fetchServersAllWithProgress(partial => {
+        if (!canConnect()) return
+        corsErrorSites.value = [...(partial.corsErrorSites || [])]
+        if (initial && partial.servers?.length) applySnapshot(partial)
+      })
+      : await fetchServersAll()
+    if (!canConnect() || !data) return
+    applySnapshot(data)
+    // 等待最终快照，避免以加载中的默认值或部分站点的设置请求汇率。
+    if (sysConfig.value.show_price === true && !financeRatesRequested) {
+      financeRatesRequested = true
+      loadFinanceRates()
+    }
+    queueUpdates(data.latestReportUpdates, 0, now.value, true)
+    if (corsErrorSites.value.length && !corsDialog.value?.open) corsDialog.value?.showModal()
+  } catch (error) {
+    console.warn('Dashboard refresh failed', error)
+  } finally {
+    if (mounted && !document.hidden) isLoading.value = false
+  }
+}
+
+function refreshData() {
+  if (!refreshPromise) refreshPromise = loadServers().finally(() => { refreshPromise = null })
+  return refreshPromise
+}
+
+function stopLiveSockets() {
+  const previous = liveSockets
+  liveSockets = []
+  for (const socket of previous) socket.close()
+  playbackBuffers.clear()
+}
+
+function startLiveSocket() {
+  if (!canConnect() || liveSockets.length) return
+  const groups = new Map()
+  for (const server of servers.value) {
+    const index = apiIndexOf(server)
+    if (index < 0 || !server.id) continue
+    if (!groups.has(index)) groups.set(index, new Set())
+    groups.get(index).add(server.id)
+  }
+  for (const [index, ids] of groups) {
+    const socket = createLiveSocket('all', {
+      replay: false,
+      timeoutMinutes: normalizeLiveSocketTimeoutMinutes(
+        appConfig?.site_configs?.[index]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes
+      ),
+      onMessage(message) {
+        if (message?.type !== 'batchUpdate' || !liveSockets.includes(socket) || !Array.isArray(message.updates)) return
+        queueUpdates(message.updates.filter(update => ids.has(update?.serverId)), index, message.ts)
+      },
+      onTimeout() {
+        showLiveTimeoutModal.value = true
+        stopLiveSockets()
+      },
+      onStatus({ connected }) {
+        // 若底层退避计时器与关闭事件交错，立即丢弃过期连接。
+        if (connected && (!canConnect() || !liveSockets.includes(socket))) socket.close()
+      }
+    }, index, [...ids])
+    liveSockets.push(socket)
+  }
+}
+
+function closeLiveConnection() {
+  liveConnectionClosedByUser = true
+  showLiveTimeoutModal.value = false
+  stopLiveSockets()
+}
+function continueLiveConnection() {
+  showLiveTimeoutModal.value = false
+  liveConnectionClosedByUser = false
+  startLiveSocket()
+}
+
+async function handleVisibility() {
+  if (document.hidden) {
+    stopLiveSockets()
+    return
+  }
+  if (!canConnect() || liveSockets.length) return
+  await refreshData()
+  if (canConnect()) startLiveSocket()
 }
 
 onMounted(async () => {
-  financeCurrency.value = getStoredFinanceCurrency()
-  loadFinanceRates()
-
-  await loadDashboardConfig()
-  const rawSavedView = localStorage.getItem(STORAGE.VIEW_PREFERENCE)
-  const savedView = normalizeDashboardView(rawSavedView, sysConfig.value.display_mode)
-  currentView.value = savedView
-  if (rawSavedView && rawSavedView !== savedView) {
-    localStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView)
-  }
-  await refreshData()
-  await nextTick()
-  scheduleFilterMeasurement()
-  if (window.ResizeObserver && filterWrap.value) {
-    filterResizeObserver = new ResizeObserver(scheduleFilterMeasurement)
-    filterResizeObserver.observe(filterWrap.value)
-  } else {
-    window.addEventListener('resize', scheduleFilterMeasurement)
-  }
-  document.addEventListener('click', closeFilterMoreOnOutsideClick)
+  mounted = true
+  window.addEventListener('resize', updateWidth)
+  window.addEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
   window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
-  startLiveSocket()
   document.addEventListener('visibilitychange', handleVisibility)
-
-  // 每秒更新 now 变量，使相对时间实时刷新
-  runDashboardTick()
-  timeUpdateInterval = setInterval(runDashboardTick, 1000)
-
-  if (currentView.value === 'map') {
-    switchView('map')
+  const config = appConfig ?? await (fallbackConfigPromise ??= fetchConfig().catch(() => null))
+  if (!mounted) return
+  sysConfig.value = {
+    ...sysConfig.value, ...config,
+    site_title: (multiSite && getTitle()) || config?.site_title || DEFAULT_SITE_TITLE,
+    frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(config?.frontend_ws_timeout_minutes)
   }
-
-  themeObserver = new MutationObserver((mutations) => {
-    mutations.forEach((mutation) => {
-      if (mutation.attributeName === 'class' && currentView.value === 'map') {
-        currentMapDataStr = ''
-        drawMarkers()
-      }
-    })
-  })
-  themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] })
+  configReady = true
+  tickTimer = setInterval(runDashboardTick, TICK_MS)
+  await handleVisibility()
 })
 
 onUnmounted(() => {
+  mounted = false
   document.removeEventListener('visibilitychange', handleVisibility)
-  document.removeEventListener('click', closeFilterMoreOnOutsideClick)
+  window.removeEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
   window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)
-  window.removeEventListener('resize', scheduleFilterMeasurement)
-  if (filterMeasureTimer) clearTimeout(filterMeasureTimer)
-  if (filterResizeObserver) filterResizeObserver.disconnect()
-  if (timeUpdateInterval) clearInterval(timeUpdateInterval)
+  window.removeEventListener('resize', updateWidth)
+  clearInterval(tickTimer)
   stopLiveSockets()
-  if (themeObserver) themeObserver.disconnect()
 })
 </script>
+
+<style scoped>
+.glass-dashboard {
+  --primary: var(--accent-primary, #65adff);
+  --soft: var(--accent-primary-soft, #4c93ff29);
+  --line: var(--glass-border, #92a7c630);
+  --secondary: var(--text-secondary, #a6b5c8);
+  --green: var(--semantic-green, var(--accent-green, #34d399));
+  --red: var(--semantic-red, var(--accent-red, #f87171));
+  --surface: var(--glass-bg, #0c142399);
+  --solid: var(--glass-bg-strong, #111c30f2);
+  --subtle: var(--glass-bg-subtle, #93a6c220);
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  color: var(--text-primary, #eef4ff);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+body.light .glass-dashboard {
+  --primary: var(--accent-primary, #1664cd);
+  --surface: var(--glass-bg, #ffffffb3);
+  --solid: var(--glass-bg-strong, #fffffff5);
+  --secondary: var(--text-secondary, #53647a);
+  color: var(--text-primary, #18283e);
+}
+.dashboard-content {
+  flex: 1;
+  padding: 24px 0 36px;
+}
+.surface {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--glass-radius, 18px);
+  backdrop-filter: blur(var(--glass-blur, 5px));
+  box-shadow: var(--glass-shadow, 0 6px 24px #0001);
+}
+button, select { color: inherit; font: inherit; cursor: pointer; }
+button:hover { border-color: var(--glass-border-hover, var(--primary)); }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.page-message { padding: 56px 18px; text-align: center; color: var(--secondary); }
+.page-message a, .down { color: var(--primary); }
+.positive { color: var(--green); }
+.negative { color: var(--red); }
+.overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(196px, 100%), 1fr)); gap: 16px; }
+.overview:not(:empty) { margin-bottom: 22px; }
+.overview-item { display: grid; align-content: space-between; gap: 6px; padding: 16px 20px; min-width: 0; text-align: left; }
+.overview-label, .overview-foot { display: flex; align-items: center; gap: 7px; color: var(--secondary); font-size: 13px; }
+.overview-label { font-weight: 550; }
+.overview-label svg { width: 17px; height: 17px; fill: none; stroke: var(--primary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.overview-number { font-size: clamp(19px, 1.7vw, 26px); letter-spacing: -.025em; line-height: 1.4; font-weight: 650; overflow-wrap: anywhere; }
+.overview-number span { font-size: .72em; font-weight: 500; color: var(--secondary); }
+.overview-foot { justify-content: space-between; min-height: 20px; }
+.overview-foot time { font-size: 12px; }
+.finance-trigger { transition: border-color .2s; }
+.finance-trigger:hover .overview-number { color: var(--primary); }
+.filter-tools, .filter-switch, .filter-items, .filter-tools button { display: flex; align-items: center; gap: 8px; }
+.filter-tools { margin-bottom: 22px; flex-wrap: wrap; gap: 12px 18px; }
+.filter-switch { border-radius: 99px; gap: 0; padding: 3px; }
+.filter-tools button { border-radius: 99px; font-size: 13px; padding: 7px 13px; max-width: 100%; color: var(--secondary); line-height: 20px; }
+.filter-switch button { border: 0; background: transparent; padding: 5px 12px; }
+.filter-switch button[aria-pressed="true"] { background: var(--soft); color: var(--primary); }
+.filter-items { flex-wrap: wrap; max-width: 100%; }
+.filter-items button[aria-pressed="true"] { color: var(--primary); background: color-mix(in srgb, var(--primary) 13%, var(--surface)); border-color: var(--primary); }
+.filter-tools button:hover { color: var(--primary); }
+.filter-name { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.filter-items img { width: 19px; height: 14px; border-radius: 3px; object-fit: cover; }
+.count { padding: 1px 6px; border-radius: 99px; background: var(--subtle); font-size: 11px; font-weight: 600; line-height: 16px; }
+.node-section + .node-section { margin-top: 26px; }
+.node-section h2 { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 600; margin: 0 0 12px; overflow-wrap: anywhere; }
+.node-section h2::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.node-section .count { color: var(--secondary); }
+.node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 18px; }
+.node-grid.compact { gap: 12px; }
+.dashboard-modal { width: min(560px, calc(100% - 28px)); max-height: 88vh; padding: 0; margin: auto; color: inherit; background: var(--solid); }
+.dashboard-modal::backdrop { background: rgba(5, 11, 26, .4); backdrop-filter: blur(4px); }
+.dialog-content { display: grid; gap: 20px; padding: 22px; }
+.dialog-content header, .finance-tools, .finance-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dialog-content h2 { font-size: 19px; font-weight: 650; }
+.dialog-content p { color: var(--red); overflow-wrap: anywhere; }
+.dismiss, .finance-tools select { background: var(--subtle); border-radius: 10px; border: 1px solid var(--line); }
+.dismiss { font-size: 21px; line-height: 1; width: 32px; height: 32px; }
+.finance-figures, .finance-rates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.finance-figures div { padding: 14px 12px; border-radius: var(--glass-radius-sm, 12px); background: var(--subtle); }
+.finance-figures span, .finance-meta, .finance-rates, .finance-tools { color: var(--secondary); font-size: 12px; }
+.finance-figures strong { display: block; margin-top: 6px; font-size: 18px; overflow-wrap: anywhere; }
+.finance-figures div:nth-child(2) { background: var(--soft); color: var(--primary); }
+.finance-tools select { padding: 6px 10px; margin-left: 6px; color: var(--text-primary, inherit); }
+.finance-tools option { background: var(--bg-card-solid, #142035); }
+body.light .finance-tools option { background: var(--bg-card-solid, #fff); }
+.finance-rates b { color: var(--text-primary, inherit); margin-left: 5px; font-weight: 500; }
+.finance-meta { border-top: 1px solid var(--line); padding-top: 16px; }
+.glass-dashboard :deep(.live-timeout-dialog) { background: var(--solid); border: 1px solid var(--line); border-radius: var(--glass-radius, 18px); }
+.glass-dashboard :deep(.live-timeout-dialog .modal-header),
+.glass-dashboard :deep(.live-timeout-icon) { display: none; }
+@media (max-width: 1020px) {
+  .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .overview-item:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@media (max-width: 639px) {
+  .dashboard-content { padding-top: 14px; }
+  .node-grid { grid-template-columns: 1fr; gap: 12px; }
+  .overview { gap: 9px; }
+  .overview:not(:empty), .filter-tools { margin-bottom: 16px; }
+  .overview-item { padding: 12px; gap: 4px; }
+  .overview-label, .overview-foot { font-size: 12px; gap: 4px; flex-wrap: wrap; }
+  .overview-number { font-size: clamp(15px, 4.6vw, 19px); }
+  .overview-foot time { font-size: 11px; }
+  .filter-tools { gap: 10px; }
+  .filter-items { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 3px 0; }
+  .filter-items button { flex: none; font-size: 12px; padding: 5px 10px; }
+  .dialog-content { gap: 14px; padding: 16px; }
+  .finance-figures { grid-template-columns: 1fr; }
+  .finance-figures div { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; }
+  .finance-figures strong { margin: 0; font-size: 16px; }
+  .finance-rates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>

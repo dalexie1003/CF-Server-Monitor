@@ -106,38 +106,6 @@
       </div>
 
       <div class="theme-grid">
-        <div v-if="!themeSearch" class="theme-card" :class="{ active: isMikusThemeActive }">
-          <div class="theme-cover-wrap theme-cover-wrap-mikus">
-            <img src="/mikus/loli.gif" alt="Mikus" class="theme-cover theme-cover-mikus" />
-            <span v-if="isMikusThemeActive" class="theme-active-badge">● {{ trans.themeStoreInUse }}</span>
-          </div>
-          <div class="theme-info">
-            <div class="theme-header">
-              <h3 class="theme-title">Mikus</h3>
-            </div>
-            <div class="theme-tags">
-              <span v-for="tag in mikusThemeTags" :key="tag" class="theme-tag">{{ tag }}</span>
-            </div>
-            <p class="theme-desc">{{ mikusThemeDescription }}</p>
-            <div class="theme-author">by mikus-loli</div>
-            <div class="theme-actions">
-              <button
-                @click="enableMikusTheme"
-                class="btn btn-sm"
-                :class="{ 'btn-primary': applyingThemeId !== '__mikus_enable__' && !isMikusThemeActive }"
-                :disabled="applyingThemeId === '__mikus_enable__' || isMikusThemeActive"
-              >✓ {{ applyingThemeId === '__mikus_enable__' ? trans.saving : trans.enable }}</button>
-              <button
-                @click="disableMikusTheme"
-                class="btn btn-sm"
-                :class="{ 'btn-primary': applyingThemeId !== '__mikus_disable__' && isMikusThemeActive }"
-                :disabled="applyingThemeId === '__mikus_disable__' || !isMikusThemeActive"
-              >✕ {{ applyingThemeId === '__mikus_disable__' ? trans.saving : trans.close }}</button>
-              <a href="https://github.com/mikus-loli/komari-mikus" target="_blank" rel="noopener noreferrer" class="btn btn-sm">↗ {{ trans.view }}</a>
-            </div>
-          </div>
-        </div>
-
         <div v-for="theme in visibleThemes" :key="theme.id" class="theme-card" :class="{ active: isCurrentTheme(theme) }">
           <div class="theme-cover-wrap">
             <img :src="theme.cover" :alt="theme.title" class="theme-cover" @error="handleCoverError" />
@@ -289,7 +257,6 @@ import http from '../../../utils/http'
 import { currentLang } from '../../../utils/i18n'
 import { adminApi } from '../../../utils/api'
 import { normalizeDisplayMode } from '../../../utils/displayMode'
-import { isMikusThemeEnabled } from '../../../utils/themeOptions'
 import { APPEARANCE_FIELDS } from '../../../../utils/settings'
 
 const props = defineProps({
@@ -337,8 +304,6 @@ const parseThemeOptionsJson = () => {
   }
 }
 
-const isMikusThemeActive = computed(() => isMikusThemeEnabled(parseThemeOptionsJson()))
-
 const getStars = (value) => {
   const stars = Number(value)
   return Number.isFinite(stars) && stars >= 0 ? stars : 0
@@ -352,10 +317,6 @@ const getCommitId = (value) => {
 // 当前主题信息卡：名称、来源、Commit、缩略图与 GitHub 入口全部由现有数据派生，
 // 不再展示冗长的完整 URL。
 const currentThemeInfo = computed(() => {
-  if (isMikusThemeActive.value) {
-    return { name: 'Mikus', cover: '/mikus/loli.gif', builtin: true, commit: '', githubUrl: '' }
-  }
-
   const themeUrl = String(props.currentThemeUrl || '').trim()
   if (!themeUrl) {
     return { name: props.trans.builtinTheme, cover: '', builtin: true, commit: '', githubUrl: '' }
@@ -380,9 +341,7 @@ const currentThemeInfo = computed(() => {
 })
 
 const currentThemeLabel = computed(() => currentThemeInfo.value.name)
-const canResetToDefault = computed(() => !!props.currentThemeUrl || isMikusThemeActive.value)
-const mikusThemeTags = computed(() => [props.trans.mikusThemeTagBuiltin, 'Mikus', props.trans.mikusThemeTagSakura])
-const mikusThemeDescription = computed(() => props.trans.mikusThemeDescription)
+const canResetToDefault = computed(() => !!props.currentThemeUrl)
 
 const themeMatchesSearch = (theme) => {
   const query = String(themeSearch.value || '').trim().toLocaleLowerCase()
@@ -409,7 +368,7 @@ const visibleThemes = computed(() => {
 
 // Derive the appearance payload from the shared APPEARANCE_FIELDS constant so it
 // always stays in sync with the backend. The theme store re-sends appearance on
-// every apply/switch/Mikus toggle, and the backend overwrites the whole
+// every theme switch, and the backend overwrites the whole
 // appearance_options row — any omitted field would be wiped (e.g. custom_bg_mobile).
 // NOTE: this relies on props.settings carrying the current value for every field in
 // APPEARANCE_FIELDS. If a field is added to APPEARANCE_FIELDS later, make sure it is
@@ -826,51 +785,6 @@ const saveThemeUrl = async (themeUrl, applyingId) => {
   } finally {
     applyingThemeId.value = ''
   }
-}
-
-const saveMikusTheme = async (enabled, applyingId) => {
-  if (applyingThemeId.value) return
-
-  applyingThemeId.value = applyingId
-  try {
-    const themeOptions = parseThemeOptionsJson()
-    if (enabled) {
-      themeOptions.mikus = 1
-    } else {
-      delete themeOptions.mikus
-    }
-
-    const result = await adminApi({
-      action: 'save_settings',
-      settings: {
-        ...buildAppearanceSettings(themeOptions),
-        theme_url: ''
-      }
-    }, props.selectedApiIndex)
-
-    if (result.error) {
-      showThemeMessage(props.trans[result.error] || result.error || props.trans.themeApplyFailed)
-      return
-    }
-
-    emit('theme-applied', '')
-    emit('theme-options-applied', themeOptions)
-    showThemeMessage(props.trans.themeApplied)
-  } catch (e) {
-    showThemeMessage(e.message || props.trans.themeApplyFailed)
-  } finally {
-    applyingThemeId.value = ''
-  }
-}
-
-const enableMikusTheme = async () => {
-  if (isMikusThemeActive.value) return
-  await saveMikusTheme(true, '__mikus_enable__')
-}
-
-const disableMikusTheme = async () => {
-  if (!isMikusThemeActive.value) return
-  await saveMikusTheme(false, '__mikus_disable__')
 }
 
 const applyTheme = async (theme) => {
@@ -1336,15 +1250,6 @@ watch(
   color: var(--accent-green);
   font-size: 11px;
   white-space: nowrap;
-}
-
-.theme-cover-wrap-mikus {
-  background: linear-gradient(135deg, rgba(255, 183, 197, 0.18), rgba(77, 166, 255, 0.12));
-}
-
-.theme-cover-mikus {
-  object-fit: contain;
-  padding: 14px;
 }
 
 .theme-info {

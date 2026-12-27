@@ -344,6 +344,8 @@ export default {
           display_mode: appearanceOptions.display_mode || 'bar',
           preferred_theme: appearanceOptions.preferred_theme || 'auto',
           default_language: appearanceOptions.default_language || 'auto',
+          custom_bg: appearanceOptions.custom_bg || '',
+          custom_bg_mobile: appearanceOptions.custom_bg_mobile || '',
           theme_options: appearanceOptions.theme_options || {},
           verified: verified,
           turnstile_verified: turnstileVerified,

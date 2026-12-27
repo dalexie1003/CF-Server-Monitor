@@ -25,6 +25,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   const scope = (subscribe || 'all').toLowerCase()
   let ws = null
   let manualClose = false
+  let connectionGeneration = 0
   let reconnectTimer = null
   let reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
   let reconnectAttempts = 0
@@ -142,8 +143,8 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     }
   }
 
-  const connect = () => {
-    manualClose = false
+  const connect = gen => {
+    if (manualClose || gen !== connectionGeneration) return
     let socket = null
     try {
       const url = new URL(`${getWsBaseByIndex(apiIndex)}/api/ws`)
@@ -160,7 +161,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     }
 
     socket.addEventListener('open', () => {
-      if (socket !== ws || manualClose) {
+      if (socket !== ws || manualClose || gen !== connectionGeneration) {
         try { socket.close() } catch (_) {}
         return
       }
@@ -175,6 +176,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       } catch (_) {}
       setStatus(true, 'connected')
 
+      if (socket !== ws || manualClose || gen !== connectionGeneration) return
       clearConnectionLifetimeTimer()
       if (maxConnectionDurationMs === 0) return
       connectionLifetimeTimer = setTimeout(() => {
@@ -190,7 +192,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     })
 
     socket.addEventListener('message', (event) => {
-      if (socket !== ws) return
+      if (socket !== ws || manualClose || gen !== connectionGeneration) return
       let msg = null
       try {
         msg = typeof event.data === 'string' ? JSON.parse(event.data) : null
@@ -208,7 +210,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       ws = null
       clearConnectionLifetimeTimer()
       setStatus(false, event.reason || 'disconnected')
-      scheduleReconnect()
+      scheduleReconnect(gen)
     })
 
     socket.addEventListener('error', () => {
@@ -218,44 +220,50 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     })
   }
 
-  const scheduleReconnect = () => {
-    if (manualClose) return
-    if (reconnectTimer) return
+  const scheduleReconnect = gen => {
+    if (manualClose || gen !== connectionGeneration || reconnectTimer !== null) return
     if (reconnectAttempts >= TIME.MAX_RECONNECT_ATTEMPTS) {
       setStatus(false, 'max reconnect attempts reached')
       return
     }
 
+    const delay = reconnectDelay
+    reconnectAttempts++
+    reconnectDelay = Math.min(reconnectDelay * 2, TIME.RECONNECT_MAX_DELAY_MS)
     reconnectTimer = setTimeout(() => {
+      if (manualClose || gen !== connectionGeneration) return
       reconnectTimer = null
-      reconnectAttempts++
-      const delay = reconnectDelay
-      reconnectDelay = Math.min(reconnectDelay * 2, TIME.RECONNECT_MAX_DELAY_MS)
-      setTimeout(connect, delay)
-    }, 50)
+      connect(gen)
+    }, delay)
   }
 
-  connect()
+  const stopConnection = () => {
+    connectionGeneration++
+    clearReplayTimers()
+    clearConnectionLifetimeTimer()
+    if (reconnectTimer !== null) clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    const previous = ws
+    ws = null
+    try { previous?.close() } catch (_) {}
+  }
+
+  connect(connectionGeneration)
 
   return {
     close() {
       manualClose = true
-      reconnectAttempts = TIME.MAX_RECONNECT_ATTEMPTS
-      clearReplayTimers()
-      clearConnectionLifetimeTimer()
-      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-      if (ws) { try { ws.close() } catch (_) {} ws = null }
+      stopConnection()
       setStatus(false, 'disconnected')
     },
     reconnect() {
+      stopConnection()
       manualClose = false
       reconnectAttempts = 0
-      clearReplayTimers()
-      clearConnectionLifetimeTimer()
-      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-      if (ws) { try { ws.close() } catch (_) {} ws = null }
+      reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
+      const gen = connectionGeneration
       setStatus(false, 'reconnecting')
-      connect()
+      connect(gen)
     },
     get isConnected() {
       return isConnected

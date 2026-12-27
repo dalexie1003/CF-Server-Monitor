@@ -9,6 +9,8 @@ import {
   buildApiDomainsWithWs,
   buildCspHeader,
   buildBackgroundStyle,
+  buildWallpaperPreloadTags,
+  escapeHtml,
   stripCspMeta,
   injectApiBase
 } from '../utils/csp.js';
@@ -52,24 +54,15 @@ async function loadFrontendFiles(env) {
   }
 }
 
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function insertBeforeHeadClose(html, content) {
   if (/<\/head>/i.test(html)) {
-    return html.replace(/<\/head>/i, `${content}\n</head>`);
+    return html.replace(/<\/head>/i, () => `${content}\n</head>`);
   }
   return `${content}\n${html}`;
 }
 
 function injectTitle(html, title) {
-  const safeTitle = escapeHtml(title || DEFAULT_SITE_TITLE);
+  const safeTitle = escapeHtml(typeof title === 'string' && title || DEFAULT_SITE_TITLE);
   if (/<title>.*?<\/title>/is.test(html)) {
     return html.replace(/<title>.*?<\/title>/is, `<title>${safeTitle}</title>`);
   }
@@ -77,7 +70,7 @@ function injectTitle(html, title) {
 }
 
 function injectFavicon(html, favicon) {
-  const value = String(favicon || '').trim();
+  const value = typeof favicon === 'string' ? favicon.trim() : '';
   if (!value) return html;
 
   const safeFavicon = escapeHtml(value);
@@ -117,7 +110,7 @@ function getEnvApiBases(env) {
   return parseCspOrigins(env?.API_BASE || '');
 }
 
-function injectAppearanceSettings(html, settings, env = {}) {
+function injectAppearanceSettings(html, settings, env = {}, { isBuiltinFrontend = false } = {}) {
   let modifiedHtml = stripCspMeta(html);
 
   modifiedHtml = injectTitle(modifiedHtml, settings.site_title || DEFAULT_SITE_TITLE);
@@ -136,11 +129,21 @@ function injectAppearanceSettings(html, settings, env = {}) {
   const apiDomains = buildApiDomainsWithWs(rawApiDomains);
   const csp = buildCspHeader({ staticDomains, apiDomains });
 
-  if (settings.custom_head) {
+  const preloadTags = buildWallpaperPreloadTags({
+    customBg: settings.custom_bg,
+    customBgMobile: settings.custom_bg_mobile,
+    themeOptions: settings.theme_options,
+    cspStatic
+  });
+  if (preloadTags) {
+    modifiedHtml = insertBeforeHeadClose(modifiedHtml, preloadTags);
+  }
+
+  if (typeof settings.custom_head === 'string' && settings.custom_head) {
     modifiedHtml = insertBeforeHeadClose(modifiedHtml, settings.custom_head);
   }
 
-  if (settings.custom_script) {
+  if (typeof settings.custom_script === 'string' && settings.custom_script) {
     if (/<\/body>/i.test(modifiedHtml)) {
       modifiedHtml = modifiedHtml.replace(/<\/body>/i, `<script>${settings.custom_script}</script>\n</body>`);
     } else {
@@ -148,8 +151,12 @@ function injectAppearanceSettings(html, settings, env = {}) {
     }
   }
 
-  if (settings.custom_bg || settings.custom_bg_mobile) {
-    modifiedHtml = insertBeforeHeadClose(modifiedHtml, buildBackgroundStyle(settings.custom_bg, settings.custom_bg_mobile));
+  // 内置页面由 WallpaperLayer 渲染壁纸，只有外部主题需要兼容旧的背景样式。
+  if (!isBuiltinFrontend) {
+    const backgroundStyle = buildBackgroundStyle(settings.custom_bg, settings.custom_bg_mobile);
+    if (backgroundStyle) {
+      modifiedHtml = insertBeforeHeadClose(modifiedHtml, backgroundStyle);
+    }
   }
 
   return {
@@ -180,7 +187,7 @@ function getContentType(path) {
 }
 
 function normalizeThemeUrl(value) {
-  const raw = String(value || '').trim();
+  const raw = typeof value === 'string' ? value.trim() : '';
   if (!raw) return '';
 
   try {
@@ -427,8 +434,8 @@ async function loadThemeIndex(themeUrl) {
   return normalizeThemeAssetUrls(await response.text());
 }
 
-function buildHtmlResponse(html, settings, request, env = {}, previewThemeUrl = '') {
-  const rendered = injectAppearanceSettings(html, settings, env);
+function buildHtmlResponse(html, settings, request, env = {}, { isBuiltinFrontend = false, previewThemeUrl = '' } = {}) {
+  const rendered = injectAppearanceSettings(html, settings, env, { isBuiltinFrontend });
   const headers = new Headers({
     'Content-Type': 'text/html;charset=UTF-8',
     'X-Content-Type-Options': 'nosniff',
@@ -527,7 +534,7 @@ export async function serveFrontend(request, env, settings = null) {
   if (!shouldUseBuiltinFrontend(path) && effectiveThemeUrl) {
     const themeHtml = await loadThemeIndex(effectiveThemeUrl);
     if (themeHtml) {
-      return buildHtmlResponse(themeHtml, settings, request, env, previewThemeUrl);
+      return buildHtmlResponse(themeHtml, settings, request, env, { isBuiltinFrontend: false, previewThemeUrl });
     }
     return buildThemeIndexErrorResponse();
   }
@@ -536,7 +543,7 @@ export async function serveFrontend(request, env, settings = null) {
   const html = files['dashboard.html'];
 
   if (html) {
-    return buildHtmlResponse(html, settings, request, env);
+    return buildHtmlResponse(html, settings, request, env, { isBuiltinFrontend: true });
   }
 
   return new Response('Frontend not available. Please build the frontend first with `npm run build:frontend`.', {

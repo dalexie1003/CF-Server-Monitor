@@ -1,122 +1,82 @@
-import { ref, onMounted } from "vue";
-import { STORAGE } from "../utils/constants";
+import { getCurrentScope, onScopeDispose, ref } from 'vue'
+import { STORAGE } from '../utils/constants.js'
 
-const STORAGE_KEY = STORAGE.THEME_PREFERENCE;
-const themeChangeCallbacks = [];
+export const THEME_MODES = [
+  { key: 'auto', labelKey: 'modeSystem', icon: 'M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM12 17v4m-4 0h8' },
+  { key: 'light', labelKey: 'modeLight', icon: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5' },
+  { key: 'dark', labelKey: 'modeDark', icon: 'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z' }
+]
 
-const currentTheme = ref("auto");
-let defaultTheme = "auto";
+const themeChangeCallbacks = new Set()
+const currentTheme = ref('auto')
+const resolvedTheme = ref('dark')
+let defaultTheme = 'auto'
+let initialized = false
 
-const normalizeTheme = (theme, fallback = "auto") => {
-  const value = String(theme || "").trim().toLowerCase();
-  if (value === "dark" || value === "light" || value === "auto") {
-    return value;
-  }
-  return fallback === "dark" || fallback === "light" ? fallback : "auto";
-};
+const normalizeTheme = (theme, fallback = 'auto') => {
+  const value = String(theme || '').trim().toLowerCase()
+  return ['auto', 'light', 'dark'].includes(value) ? value : fallback
+}
 
-// 跟随系统明暗偏好:浏览器/系统为暗色时返回 dark,否则返回 light
-const getSystemTheme = () => {
-  if (typeof window !== "undefined" && window.matchMedia) {
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
-  }
-  return "dark";
-};
-
-const resolveTheme = (theme) => {
-  if (theme === "auto") {
-    return getSystemTheme();
-  }
-  return theme;
-};
+const media = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)')
+const getPreferredTheme = () => normalizeTheme(localStorage.getItem(STORAGE.THEME_PREFERENCE), defaultTheme)
 
 const applyTheme = (theme) => {
-  const resolved = resolveTheme(theme);
-  document.body.classList.remove("dark", "light");
-  if (resolved !== "dark") {
-    document.body.classList.add(resolved);
-  }
-  themeChangeCallbacks.forEach((cb) => cb(resolved));
-};
+  const mode = normalizeTheme(theme)
+  const resolved = mode === 'auto' ? (media && !media.matches ? 'light' : 'dark') : mode
+  resolvedTheme.value = resolved
+  document.body.classList.remove('dark')
+  document.body.classList.toggle('light', resolved === 'light')
+  themeChangeCallbacks.forEach(callback => callback(resolved))
+}
 
-// 模块级媒体查询监听器:仅注册一次,系统明暗变化且处于 auto 模式时实时切换
-let systemThemeMediaQuery = null;
-let systemThemeListener = null;
-const ensureSystemThemeListener = () => {
-  if (
-    systemThemeMediaQuery ||
-    typeof window === "undefined" ||
-    !window.matchMedia
-  ) {
-    return;
-  }
-  systemThemeMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-  systemThemeListener = () => {
-    if (currentTheme.value === "auto") {
-      applyTheme("auto");
-    }
-  };
-  // 兼容旧版 Safari:addListener 已废弃但部分浏览器仍需
-  if (systemThemeMediaQuery.addEventListener) {
-    systemThemeMediaQuery.addEventListener("change", systemThemeListener);
-  } else if (systemThemeMediaQuery.addListener) {
-    systemThemeMediaQuery.addListener(systemThemeListener);
-  }
-};
-ensureSystemThemeListener();
+// 预览也跟随系统明暗变化，但不写入浏览器偏好。
+const previewTheme = (theme) => {
+  currentTheme.value = normalizeTheme(theme)
+  applyTheme(currentTheme.value)
+}
 
-export const useTheme = () => {
-  const getPreferredTheme = () => {
-    return normalizeTheme(localStorage.getItem(STORAGE_KEY), defaultTheme);
-  };
+const setTheme = (theme) => {
+  const mode = normalizeTheme(theme)
+  localStorage.setItem(STORAGE.THEME_PREFERENCE, mode)
+  previewTheme(mode)
+}
 
-  const setTheme = (theme) => {
-    const normalizedTheme = normalizeTheme(theme);
-    localStorage.setItem(STORAGE_KEY, normalizedTheme);
-    currentTheme.value = normalizedTheme;
-    applyTheme(normalizedTheme);
-  };
+const toggleTheme = () => {
+  const themes = ['dark', 'light', 'auto']
+  setTheme(themes[(themes.indexOf(currentTheme.value) + 1) % themes.length])
+  return currentTheme.value
+}
 
-  const toggleTheme = () => {
-    const themes = ["dark", "light", "auto"];
-    const currentIndex = themes.indexOf(currentTheme.value);
-    const nextIndex = (currentIndex + 1) % themes.length;
-    setTheme(themes[nextIndex]);
-    return themes[nextIndex];
-  };
-
-  const initTheme = () => {
-    const saved = getPreferredTheme();
-    currentTheme.value = saved;
-    applyTheme(saved);
-  };
-
-  const onThemeChange = (callback) => {
-    themeChangeCallbacks.push(callback);
-  };
-
-  onMounted(() => {
-    initTheme();
-  });
-
-  return {
-    currentTheme,
-    setTheme,
-    getPreferredTheme,
-    applyTheme,
-    toggleTheme,
-    initTheme,
-    onThemeChange,
-  };
-};
+const initTheme = () => {
+  initialized = true
+  previewTheme(getPreferredTheme())
+}
 
 export const applyDefaultTheme = (theme) => {
-  defaultTheme = normalizeTheme(theme);
-  const effectiveTheme = normalizeTheme(localStorage.getItem(STORAGE_KEY), defaultTheme);
-  currentTheme.value = effectiveTheme;
-  applyTheme(effectiveTheme);
-};
+  defaultTheme = normalizeTheme(theme)
+  initTheme()
+}
 
-export default useTheme;
+const onSystemChange = () => {
+  if (currentTheme.value === 'auto') applyTheme('auto')
+}
+if (media?.addEventListener) media.addEventListener('change', onSystemChange)
+else if (media?.addListener) media.addListener(onSystemChange)
+
+const onThemeChange = (callback) => {
+  themeChangeCallbacks.add(callback)
+  const unsubscribe = () => themeChangeCallbacks.delete(callback)
+  if (getCurrentScope()) onScopeDispose(unsubscribe)
+  return unsubscribe
+}
+
+export const useTheme = () => {
+  if (!initialized && typeof document !== 'undefined') initTheme()
+  return {
+    currentTheme, resolvedTheme, setTheme, getPreferredTheme, applyTheme,
+    previewTheme, toggleTheme, initTheme, onThemeChange
+  }
+}
+
+export default useTheme

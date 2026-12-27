@@ -1,14 +1,222 @@
-export const normalizeThemeOptions = (options) => {
-  return options && typeof options === 'object' && !Array.isArray(options)
-    ? options
-    : {}
+import { normalizeDashboardView } from './displayMode.js'
+
+export const DEFAULT_THREE_NET_PANEL_COUNT = 3
+export const MIN_THREE_NET_PANEL_COUNT = 0
+export const MAX_THREE_NET_PANEL_COUNT = 8
+
+export const DEFAULT_GLASS_THEME_OPTIONS = Object.freeze({
+  appearance_mode: 'auto',
+  accent_color: 'blue',
+  main_width: 85,
+  blur_value: 5,
+  light_surface_alpha: 0.50,
+  dark_surface_alpha: 0.50,
+  bg_mask_opacity: 0.15,
+  bg_desktop_urls: '',
+  bg_mobile_urls: '',
+  bg_rotation_mode: 'fixed',
+  bg_rotation_minutes: 15,
+  bg_poster_url: '',
+  bg_position: 'center',
+  mobile_disable_video_bg: false,
+  logo_url: '',
+  logo_shape: 'original',
+  desktop_default_view: 'card',
+  mobile_default_view: 'compact',
+  show_overview: true,
+  show_overview_online: true,
+  show_overview_speed: true,
+  show_overview_traffic: true,
+  show_overview_value: true,
+  default_currency: 'CNY',
+  three_net_panel_count: DEFAULT_THREE_NET_PANEL_COUNT,
+  hide_extra_footer: false,
+  custom_footer_text: ''
+})
+
+const palette = (primary) => {
+  const rgb = primary.slice(1).match(/../g).map(channel => parseInt(channel, 16)).join(', ')
+  return { primary, rgb, soft: `rgba(${rgb}, 0.14)`, glow: `rgba(${rgb}, 0.32)` }
 }
 
-const MIKUS_ASSET_BASE = '/mikus'
-const MIKUS_SAKURA_ID = 'mikus-global-sakura-background'
-const MIKUS_SAKURA_COUNT = 15
+export const ACCENT_PRESETS = [
+  { key: 'blue', labelKey: 'accentBlue', light: palette('#2563eb'), dark: palette('#38bdf8') },
+  { key: 'emerald', labelKey: 'accentEmerald', light: palette('#047857'), dark: palette('#34d399') },
+  { key: 'indigo', labelKey: 'accentIndigo', light: palette('#4f46e5'), dark: palette('#a5b4fc') },
+  { key: 'cyan', labelKey: 'accentCyan', light: palette('#0e7490'), dark: palette('#22d3ee') },
+  { key: 'amber', labelKey: 'accentAmber', light: palette('#b45309'), dark: palette('#fbbf24') },
+  { key: 'rose', labelKey: 'accentRose', light: palette('#be123c'), dark: palette('#fb7185') }
+]
 
-const MIKUS_MOBILE_SAKURA_COUNT = 10
+export const normalizeThemeOptions = (options) =>
+  options && typeof options === 'object' && !Array.isArray(options) ? options : {}
+
+// 抽屉只管理内置字段，保留目标站点的第三方配置，包括保存前刚更新的值。
+export const mergeGlassThemeOptions = (current, draft) => {
+  const merged = { ...normalizeThemeOptions(current) }
+  const resolved = resolveGlassThemeOptions(draft)
+  for (const key of Object.keys(DEFAULT_GLASS_THEME_OPTIONS)) merged[key] = resolved[key]
+  return merged
+}
+
+const trimmed = value => typeof value === 'string' ? value.trim() : ''
+
+const safeMediaUrl = (value) => {
+  const url = trimmed(value)
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(url)) return url
+  // 浏览器会把反斜杠当成路径分隔符，不能让相对路径变成跨站地址。
+  if (/[\\\x00-\x1f\x7f]/.test(url)) return ''
+  if (/^\/(?!\/)/.test(url)) return url
+  if (!/^https?:\/\/[^/\s]/i.test(url)) return ''
+  try {
+    return new URL(url).hostname ? url : ''
+  } catch {
+    return ''
+  }
+}
+
+export const parseWallpaperUrls = (raw) => {
+  const urls = new Set()
+  for (const source of Array.isArray(raw) ? raw : [raw]) {
+    for (const line of trimmed(source).split(/[\r\n]+/)) {
+      // data URI 的第一个逗号分隔 MIME 信息和图片内容。
+      for (const entry of /^\s*data:/i.test(line) ? [line] : line.split(',')) {
+        const url = safeMediaUrl(entry)
+        if (url) urls.add(url)
+      }
+    }
+  }
+  return [...urls]
+}
+
+export const isVideoUrl = (url) => {
+  const path = trimmed(url).split(/[?#]/, 1)[0].replace(/^(?:https?:)?\/\/[^/]*/i, '')
+  return /\.(mp4|webm)$/i.test(path)
+}
+
+const numericOption = (value, fallback, min, max, scale = 1) => {
+  if (typeof value !== 'number' && !trimmed(value)) return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  const bounded = Math.max(min, Math.min(max, number))
+  return Math.round((bounded + Number.EPSILON) * scale) / scale
+}
+
+export const getThreeNetPanelCount = (options) => numericOption(
+  normalizeThemeOptions(options).three_net_panel_count,
+  DEFAULT_THREE_NET_PANEL_COUNT, MIN_THREE_NET_PANEL_COUNT, MAX_THREE_NET_PANEL_COUNT
+)
+
+const enums = {
+  appearance_mode: ['auto', 'light', 'dark'],
+  accent_color: ACCENT_PRESETS.map(preset => preset.key),
+  bg_rotation_mode: ['fixed', 'random', 'interval'],
+  bg_position: ['center', 'top'],
+  logo_shape: ['original', 'circle'],
+  default_currency: ['CNY', 'USD']
+}
+
+const booleanOption = (value, fallback) => {
+  if (typeof value === 'boolean') return value
+  const flag = trimmed(value).toLowerCase()
+  if (flag === 'true' || flag === '1' || value === 1) return true
+  if (flag === 'false' || flag === '0' || value === 0) return false
+  return fallback
+}
+
+export const resolveGlassThemeOptions = (options) => {
+  const defaults = DEFAULT_GLASS_THEME_OPTIONS
+  const resolved = { ...defaults, ...normalizeThemeOptions(options) }
+  for (const [key, choices] of Object.entries(enums)) {
+    const raw = trimmed(resolved[key])
+    const value = key === 'default_currency' ? raw.toUpperCase() : raw.toLowerCase()
+    resolved[key] = choices.includes(value) ? value : defaults[key]
+  }
+  for (const [key, fallback] of Object.entries(defaults)) {
+    if (typeof fallback === 'boolean') resolved[key] = booleanOption(resolved[key], fallback)
+  }
+  for (const key of ['desktop_default_view', 'mobile_default_view']) {
+    resolved[key] = normalizeDashboardView(resolved[key], defaults[key])
+  }
+  for (const key of ['bg_desktop_urls', 'bg_mobile_urls']) {
+    const raw = resolved[key]
+    resolved[key] = Array.isArray(raw) ? parseWallpaperUrls(raw).join('\n') : trimmed(raw)
+  }
+  const number = (key, min, max, scale) => numericOption(resolved[key], defaults[key], min, max, scale)
+  resolved.main_width = number('main_width', 70, 100)
+  resolved.blur_value = number('blur_value', 0, 24)
+  resolved.light_surface_alpha = number('light_surface_alpha', 0.15, 0.95, 100)
+  resolved.dark_surface_alpha = number('dark_surface_alpha', 0.15, 0.95, 100)
+  resolved.bg_mask_opacity = number('bg_mask_opacity', 0, 0.60, 100)
+  resolved.bg_rotation_minutes = number('bg_rotation_minutes', 1, 1440)
+  resolved.three_net_panel_count = getThreeNetPanelCount(resolved)
+  resolved.bg_poster_url = safeMediaUrl(resolved.bg_poster_url)
+  resolved.logo_url = safeMediaUrl(resolved.logo_url)
+  resolved.custom_footer_text = trimmed(resolved.custom_footer_text)
+  return resolved
+}
+
+let activeOptions = DEFAULT_GLASS_THEME_OPTIONS
+const activePreset = () => ACCENT_PRESETS.find(preset => preset.key === activeOptions.accent_color) || ACCENT_PRESETS[0]
+const accentVars = ({ primary, soft, rgb, glow }) => ({
+  '--accent-primary': primary,
+  '--accent-primary-soft': soft,
+  '--accent-primary-rgb': rgb,
+  '--accent-primary-glow': glow
+})
+
+const setRootVars = (vars) => {
+  const style = document.documentElement?.style
+  if (!style) return
+  for (const [name, value] of Object.entries(vars)) style.setProperty(name, String(value))
+}
+
+export const syncGlassThemeAccent = () => {
+  if (typeof document === 'undefined') return
+  const mode = document.body?.classList?.contains('light') ? 'light' : 'dark'
+  setRootVars(accentVars(activePreset()[mode]))
+}
+
+export const applyGlassThemeOptions = (options) => {
+  const resolved = resolveGlassThemeOptions(options)
+  activeOptions = resolved
+  if (typeof document === 'undefined') return resolved
+  setRootVars({
+    '--main-width': `${resolved.main_width}vw`,
+    '--glass-blur': `${resolved.blur_value}px`,
+    '--glass-alpha-light': resolved.light_surface_alpha,
+    '--glass-alpha-dark': resolved.dark_surface_alpha,
+    '--bg-mask-opacity': resolved.bg_mask_opacity
+  })
+  syncGlassThemeAccent()
+
+  if (document.head && document.createElement) {
+    const id = 'cfsm-glass-theme-vars'
+    let style = document.getElementById?.(id)
+    if (!style) {
+      style = document.createElement('style')
+      style.id = id
+      document.head.appendChild(style)
+    }
+    const preset = activePreset()
+    const declarations = palette => Object.entries(accentVars(palette))
+      .map(([key, value]) => `${key}: ${value};`).join(' ')
+    const css = `body:not(.light) { ${declarations(preset.dark)} }\nbody.light { ${declarations(preset.light)} }`
+    if (style.textContent !== css) style.textContent = css
+  }
+  return resolved
+}
+
+// 旧版页面和主题商店仍会导入以下接口。
+export const applyCustomColors = applyGlassThemeOptions
+export const isMikusThemeEnabled = () => false
+export const applyMikusThemeOptions = () => {}
+export const setMikusThemeClass = () => {
+  if (typeof document === 'undefined') return
+  document.body?.classList?.remove('mikus-theme')
+  document.getElementById?.('mikus-global-sakura-background')?.remove()
+}
+export const getMikusAssetUrl = filename => `/mikus/${String(filename || '').replace(/^\/+/, '')}`
 
 export const isThemeOptionEnabled = (options, key) => {
   const normalizedOptions = normalizeThemeOptions(options)
@@ -27,35 +235,8 @@ export const isThemeOptionEnabled = (options, key) => {
   return true
 }
 
-export const isMikusThemeEnabled = (options) => isThemeOptionEnabled(options, 'mikus')
-
-// 首页三网面板显示的线路条数：配置保存在 theme_options.three_net_panel_count，默认 3，0 表示隐藏面板，最多 8 条。
-export const DEFAULT_THREE_NET_PANEL_COUNT = 3
-export const MAX_THREE_NET_PANEL_COUNT = 8
-export const MIN_THREE_NET_PANEL_COUNT = 0
-
-export const getThreeNetPanelCount = (options) => {
-  const value = Number(normalizeThemeOptions(options).three_net_panel_count)
-  return Number.isInteger(value) && value >= MIN_THREE_NET_PANEL_COUNT && value <= MAX_THREE_NET_PANEL_COUNT
-    ? value
-    : DEFAULT_THREE_NET_PANEL_COUNT
-}
-
-// 内置风格配色：统一保存在 theme_options.color_preset，每个风格自带深/浅两套颜色。
 export const CUSTOM_COLOR_MODES = ['dark', 'light']
 
-const CUSTOM_COLOR_KEYS = [
-  { key: 'accent_primary', cssVar: '--accent-green' },
-  { key: 'accent_secondary', cssVar: '--accent-blue' },
-  { key: 'bg_primary', cssVar: '--bg-primary' },
-  { key: 'bg_card', cssVar: '--bg-card-solid' },
-  { key: 'text_primary', cssVar: '--text-primary' },
-  { key: 'border', cssVar: '--border-color' }
-]
-
-const CUSTOM_COLOR_STYLE_ID = 'cfsm-custom-colors'
-
-// default 表示不覆盖内置配色，避免影响 Mikus 等主题。
 export const COLOR_PRESETS = [
   {
     key: 'default',
@@ -115,84 +296,3 @@ export const getColorPresetKey = (options) => {
 }
 
 export const getColorPreset = (key) => COLOR_PRESETS.find((preset) => preset.key === key) || COLOR_PRESETS[0]
-
-const hexToRgbChannels = (hex) => [
-  parseInt(hex.slice(1, 3), 16),
-  parseInt(hex.slice(3, 5), 16),
-  parseInt(hex.slice(5, 7), 16)
-].join(', ')
-
-export const applyCustomColors = (options) => {
-  if (typeof document === 'undefined' || !document.head) return
-
-  const presetKey = getColorPresetKey(options)
-  const buildDeclarations = (mode) => {
-    if (presetKey === 'default') return ''
-    const palette = getColorPreset(presetKey)[mode]
-    const declarations = CUSTOM_COLOR_KEYS.map(({ key, cssVar }) => `    ${cssVar}: ${palette[key]} !important;`)
-    declarations.push(`    --bg-card: rgba(${hexToRgbChannels(palette.bg_card)}, 0.6) !important;`)
-    // 负载 1m/5m/15m 保留绿/中/蓝色阶,中间色由皮肤主色与次色混合而成
-    declarations.push(`    --load-mid-color: color-mix(in srgb, ${palette.accent_primary} 55%, ${palette.accent_secondary}) !important;`)
-    return declarations.join('\n')
-  }
-
-  let style = document.getElementById(CUSTOM_COLOR_STYLE_ID)
-  if (!style) {
-    style = document.createElement('style')
-    style.id = CUSTOM_COLOR_STYLE_ID
-    document.head.appendChild(style)
-  }
-  style.textContent = [
-    'body:not(.light) {',
-    buildDeclarations('dark'),
-    '}',
-    'body.light {',
-    buildDeclarations('light'),
-    '}'
-  ].join('\n')
-}
-
-export const getMikusAssetUrl = (filename) => {
-  const normalizedFilename = String(filename || '').replace(/^\/+/, '')
-  return `${MIKUS_ASSET_BASE}/${normalizedFilename}`
-}
-
-const ensureMikusSakuraBackground = () => {
-  if (typeof document === 'undefined' || !document.body) return
-  if (document.getElementById(MIKUS_SAKURA_ID)) return
-
-  const background = document.createElement('div')
-  background.id = MIKUS_SAKURA_ID
-  background.className = 'mikus-global-sakura'
-  background.setAttribute('aria-hidden', 'true')
-
-  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024
-  const sakuraCount = viewportWidth <= 768 ? MIKUS_MOBILE_SAKURA_COUNT : MIKUS_SAKURA_COUNT
-  for (let index = 0; index < sakuraCount; index += 1) {
-    const petal = document.createElement('span')
-    petal.className = 'mikus-background-petal'
-    background.appendChild(petal)
-  }
-
-  document.body.insertBefore(background, document.body.firstChild)
-}
-
-const removeMikusSakuraBackground = () => {
-  if (typeof document === 'undefined') return
-  document.getElementById(MIKUS_SAKURA_ID)?.remove()
-}
-
-export const setMikusThemeClass = (enabled) => {
-  if (typeof document === 'undefined') return
-  const shouldEnable = Boolean(enabled)
-  document.body.classList.toggle('mikus-theme', shouldEnable)
-  if (shouldEnable) {
-    ensureMikusSakuraBackground()
-  } else {
-    removeMikusSakuraBackground()
-  }
-}
-
-export const applyMikusThemeOptions = (options) => {
-  setMikusThemeClass(isMikusThemeEnabled(options))
-}

@@ -115,3 +115,54 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     await vite.close()
   }
 })
+
+test('指数退避期间手动关闭会撤销唯一计时器，过期回调不能重开连接', async () => {
+  const vite = await createServer({
+    configFile: false, logLevel: 'silent', optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, watch: null, ws: false }
+  })
+  const { createLiveSocket } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const { TIME } = await vite.ssrLoadModule('/src/frontend/utils/constants.js')
+  const { window, WebSocket, setTimeout, clearTimeout } = globalThis
+  const timers = []
+  FakeWebSocket.instances = []
+  globalThis.window = { location: new URL('https://example.com/') }
+  globalThis.WebSocket = FakeWebSocket
+  globalThis.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false }
+    timers.push(timer)
+    return timer
+  }
+  globalThis.clearTimeout = timer => { timer.cleared = true }
+  let client
+  try {
+    client = createLiveSocket('all')
+    FakeWebSocket.instances[0].emit('close')
+    assert.deepEqual(timers.map(t => t.delay), [TIME.RECONNECT_INITIAL_DELAY_MS])
+    timers[0].callback()
+    assert.equal(FakeWebSocket.instances.length, 2)
+    FakeWebSocket.instances[1].emit('close')
+    assert.equal(timers.length, 2)
+    assert.equal(timers[1].delay, 2 * TIME.RECONNECT_INITIAL_DELAY_MS)
+    client.close()
+    assert.equal(timers[1].cleared, true)
+    // 即使清除前已进入任务队列，旧回调仍不能绕过手动关闭。
+    for (const timer of timers) timer.callback()
+    assert.equal(FakeWebSocket.instances.length, 2)
+    assert.equal(timers.length, 2)
+    client.reconnect()
+    assert.equal(FakeWebSocket.instances.length, 3)
+    FakeWebSocket.instances[2].emit('close')
+    assert.equal(timers[2].delay, TIME.RECONNECT_INITIAL_DELAY_MS)
+    timers[1].callback()
+    assert.equal(FakeWebSocket.instances.length, 3)
+    client.close()
+    assert.equal(timers[2].cleared, true)
+    timers[2].callback()
+    assert.equal(FakeWebSocket.instances.length, 3)
+  } finally {
+    client?.close()
+    Object.assign(globalThis, { window, WebSocket, setTimeout, clearTimeout })
+    await vite.close()
+  }
+})

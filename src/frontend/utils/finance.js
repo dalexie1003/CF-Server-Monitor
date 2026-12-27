@@ -9,7 +9,7 @@ import {
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000
 const MONTH_DAYS = 30
-const LONG_TERM_YEARS = 100
+export const LONG_TERM_YEARS = 100
 const EXCHANGE_RATE_CACHE_KEY = 'cfsm_finance_exchange_rates_cny_v1'
 const FINANCE_CURRENCY_KEY = 'cfsm_finance_currency_v1'
 
