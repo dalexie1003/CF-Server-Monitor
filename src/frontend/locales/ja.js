@@ -50,6 +50,7 @@ export default {
   modeLight: "ライト",
   modeDark: "ダーク",
   accentColor: "アクセントカラー",
+  accentMonochrome: "モノクロ",
   accentBlue: "ブルー",
   accentEmerald: "エメラルド",
   accentIndigo: "インディゴ",

@@ -641,7 +641,8 @@ import { normalizeLanguagePreference, normalizeNotificationLanguagePreference, t
 import { PING_NODE_FIELDS, validatePingNode } from '../../utils/pingNode.js'
 import { normalizeDisplayMode, resolveDisplayMode } from '../../utils/displayMode.js'
 import { applyMikusThemeOptions } from '../../utils/themeOptions.js'
-import { FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY, STORAGE } from '../../utils/constants.js'
+import { DEFAULT_REPORT_INTERVAL, FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY, STORAGE } from '../../utils/constants.js'
+import { normalizeReportInterval } from '../../../shared/reportInterval.js'
 import { usePasswordVisibility } from '../../composables/usePasswordVisibility'
 import { useTurnstile } from './composables/useTurnstile'
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../../utils/server.js'
@@ -702,10 +703,7 @@ const normalizeTgNotifySetting = (value) => {
   if (value === false || value === 'false' || value === undefined || value === null || value === '') return '0'
 
   const minutes = Number(value)
-  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 30) return '0'
-  if (minutes === 0) return '0'
-  // 最小 5 分钟：低于 5 的历史值（如 2、3、4）统一提升到 5
-  return String(Math.max(minutes, 5))
+  return Number.isInteger(minutes) && minutes >= 1 && minutes <= 30 ? String(minutes) : '0'
 }
 
 const isTgNotifyEnabled = (value) => normalizeTgNotifySetting(value) !== '0'
@@ -1126,7 +1124,7 @@ const editForm = ref({
   interface: '',
   reset_day: 1,
   collect_interval: 0,
-  report_interval: 60,
+  report_interval: DEFAULT_REPORT_INTERVAL,
   wss_report_interval: 2,
   connection_mode: 'auto',
   ping_mode: 'tcp',
@@ -1157,7 +1155,7 @@ const createBatchEditDefaults = () => ({
   interface: '',
   reset_day: 1,
   collect_interval: 0,
-  report_interval: 60,
+  report_interval: DEFAULT_REPORT_INTERVAL,
   wss_report_interval: 2,
   connection_mode: 'auto',
   ping_mode: 'tcp',
@@ -1219,7 +1217,7 @@ const installVersion = ref('')
 const installInstance = ref('')
 const pingSource = ref('')
 const collectInterval = ref(0)
-const reportInterval = ref(60)
+const reportInterval = ref(DEFAULT_REPORT_INTERVAL)
 const wssReportInterval = ref(2)
 const connectionMode = ref('auto')
 const pingMode = ref('tcp')
@@ -1929,7 +1927,7 @@ const copyCmd = (serverId) => {
   installInstance.value = ''
   pingSource.value = ''
   collectInterval.value = server?.collect_interval ?? 0
-  reportInterval.value = server?.report_interval || 60
+  reportInterval.value = normalizeReportInterval(server?.report_interval)
   wssReportInterval.value = server?.wss_report_interval || 2
   connectionMode.value = getEffectiveConnectionMode(server?.connection_mode)
   pingMode.value = getEffectivePingMode(server?.ping_mode)
@@ -2093,7 +2091,7 @@ const createEditFormFromServer = (server) => ({
     interface: server.interface || '',
     reset_day: server.reset_day ?? 1,
     collect_interval: server.collect_interval ?? 0,
-    report_interval: server.report_interval || 60,
+    report_interval: normalizeReportInterval(server.report_interval),
     wss_report_interval: server.wss_report_interval || 2,
     connection_mode: getEffectiveConnectionMode(server.connection_mode),
     ping_mode: server.ping_mode === 'icmp' ? 'icmp' : 'tcp',

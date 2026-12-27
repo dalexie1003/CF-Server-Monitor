@@ -10,7 +10,7 @@ import { addServerColumns } from '../database/updateDatabase.js';
 import { clearResourceAlertState, isSmtpNotificationTarget, sendNotification } from '../services/notification.js';
 import { getNotificationMessages } from '../services/notificationMessages.js';
 import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../database/indexOptimization.js';
-import { isValidTrafficCorrection, normalizeConnectionMode, normalizePingMode, normalizeWssReportInterval, validateAgentConfigInput, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
+import { isValidTrafficCorrection, normalizeConnectionMode, normalizePingMode, normalizeReportInterval, normalizeWssReportInterval, validateAgentConfigInput, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
 import { scheduleAgentConfigChanged, scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../utils/serverBilling.js';
 import { THEME_PREVIEW_AUTH_TTL_SECONDS } from '../utils/config.js';
@@ -1401,7 +1401,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             networkInterfaces.value,
             server.reset_day ?? 1,
             server.collect_interval ?? 0,
-            server.report_interval ?? 60,
+            normalizeReportInterval(server.report_interval),
             normalizeWssReportInterval(server.wss_report_interval),
             normalizeConnectionMode(server.connection_mode) || 'auto',
             normalizePingMode(server.ping_mode) || 'tcp',

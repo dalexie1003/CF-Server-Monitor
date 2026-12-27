@@ -233,6 +233,31 @@ test('selected servers reuse caller metadata and only query their history partit
   }
 });
 
+test('离线复核绕开有效缓存，仅查询候选，D1 部分失败不使用旧值或覆盖共享缓存', async t => {
+  clearAllCaches();
+  t.after(clearAllCaches);
+  t.mock.method(console, 'error', () => {});
+  const cache = new Map([['server-1', { timestamp: 111 }], ['server-2', { timestamp: 222 }]]);
+  setLatestMetricsCache(cache);
+  const servers = [{ id: 'server-2', history_partition_id: 2, timestamp: 0 }];
+  const db = {
+    prepare: () => ({ bind: startId => startId }),
+    async batch(statements) {
+      assert.equal(statements.length, 1);
+      assert.equal(Math.floor(statements[0] / 10_000_000_000_000), 2);
+      return [{ results: [{ timestamp: 333 }] }];
+    }
+  };
+  const read = () => getLatestTimestampsForAllServers(db, { servers, bypassCache: true });
+  assert.deepEqual(await read(), new Map([['server-2', 333]]));
+  db.batch = async () => [{ success: false, results: [] }];
+  assert.equal(await read(), null);
+  db.batch = async () => [];
+  assert.equal(await read(), null);
+  assert.equal(getLatestMetricsCache().cache, cache);
+  assert.deepEqual(await getLatestTimestampsForAllServers(db, { servers }), new Map([['server-2', 222]]));
+});
+
 test('selected timestamp cache hits and failure fallback stay scoped to requested servers', async t => {
   clearAllCaches();
   t.after(clearAllCaches);

@@ -20,6 +20,42 @@ globalThis.window = {
   matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
 }
 
+test('延迟色块按同一时段的丢包率着色，最新值和摘要只用最新一对读数', async t => {
+  const vite = await createServer({
+    configFile: false, logLevel: 'error', optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, watch: null, ws: false }
+  })
+  t.after(() => vite.close())
+  const { useServerCardData, getPingColor } = await vite.ssrLoadModule('/src/frontend/composables/useServerCardData.js')
+  const green = 'var(--accent-green)'
+  const yellow = 'var(--accent-yellow)'
+  const red = 'var(--accent-red)'
+  const neutral = 'rgba(255, 255, 255, 0.08)'
+  const samples = [
+    [0, 0, green], [199.99, undefined, green], ['199', '0', green],
+    [200, 0, yellow], [999, undefined, yellow], [10, 0.01, yellow], [300, '4.99', yellow],
+    [10, 5, red], [500, 100, red], [null, 0, red], [null, undefined, red],
+    [undefined, undefined, neutral], [null, null, neutral], [false, 100, neutral], [300, false, neutral],
+    [12, 0, green]
+  ]
+  const history = {
+    ping: samples.map(([ct], i) => ({ ts: i + 1, ct })),
+    loss: samples.map(([, ct], i) => ({ ts: i + 1, ct })).reverse()
+  }
+  for (const [ping, loss, color] of samples) {
+    assert.equal(getPingColor(ping, loss), color, `ping=${ping}, loss=${loss}`)
+    const card = useServerCardData({
+      server: { ...(color === neutral ? {} : history), ping_ct: ping, loss_ct: loss },
+      sysConfig: { show_three_net_details: true }
+    })
+    assert.equal(card.latencySummary.value.color, color === neutral ? 'var(--text-muted)' : color)
+    if (color === neutral) continue
+    const row = card.threeNetDetails.value[0]
+    assert.equal(getPingColor(row.latestPing, row.latestLoss), color)
+    assert.deepEqual(row.points.map(point => point.pingColor), samples.map(([, , expected]) => expected))
+  }
+})
+
 test('server card distinguishes no samples from a failed probe', async () => {
   const vite = await createServer({
     configFile: false,

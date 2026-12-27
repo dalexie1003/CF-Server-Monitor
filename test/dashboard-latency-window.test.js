@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Miniflare } from 'miniflare';
 
-import { getDashboardLatencyHistory } from '../src/database/schema.js';
+import { getDashboardLatencyHistory, saveMetricsHistory } from '../src/database/schema.js';
+import { createHistoryTableSql } from '../src/utils/historyFields.js';
+import { omitNullLossProbeFields } from '../src/handlers/dashboard.js';
 import { buildHistoryId } from '../src/database/indexOptimization.js';
 import {
   DASHBOARD_LATENCY_WINDOW_HOURS,
@@ -46,6 +48,43 @@ async function createHistoryTable(db) {
 function latencyRow(partitionId, timestamp, value) {
   return `(${buildHistoryId(partitionId, timestamp)}, ${timestamp}, ${value}, ${value + 1}, ${value + 2}, ${value + 3}, ${value % 10}, ${(value + 1) % 10}, ${(value + 2) % 10}, ${(value + 3) % 10})`;
 }
+
+test('REST 丢包为空时保留有效延迟，隐藏空探针和无效值', () => {
+  for (const ping of [0, 250, 0.5, '250']) {
+    assert.deepEqual(omitNullLossProbeFields({ ping_ct: ping, loss_ct: null }), { ping_ct: ping });
+  }
+  for (const ping of [null, undefined, false, '', ' ', -1, NaN, Infinity]) {
+    assert.deepEqual(omitNullLossProbeFields({ ping_ct: ping, loss_ct: null }), {});
+  }
+  assert.deepEqual(omitNullLossProbeFields({ ping_ct: null, loss_ct: 100 }), { ping_ct: null, loss_ct: 100 });
+});
+
+test('零延迟和小数丢包率从写入 D1 到首页窗口保留精度、整数和禁用标记', async t => {
+  const mf = createMiniflare();
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database('DB');
+  await db.prepare(createHistoryTableSql()).run();
+  const ts = Date.UTC(2026, 6, 29, 1);
+  await saveMetricsHistory(db, 'node', 1, {
+    ping_ct: null, ping_cu: '', ping_cm: 0, ping_bd: '0', ping_node_4: false,
+    loss_ct: 0.4, loss_cu: '0.5', loss_cm: 0, loss_bd: 5,
+    loss_node_1: 0.001, loss_node_2: -1, loss_node_3: 105, loss_node_4: false
+  }, '', ts);
+  const row = await db.prepare('SELECT ping_cm, ping_bd, loss_ct, loss_cu, loss_cm, loss_bd FROM metrics_history').first();
+  assert.deepEqual(row, { ping_cm: 0, ping_bd: 0, loss_ct: 0.4, loss_cu: 0.5, loss_cm: 0, loss_bd: 5 });
+  const server = { id: 'node', history_partition_id: 1, timestamp: ts };
+  const history = await getDashboardLatencyHistory(db, [server], { now: ts + 60_000, cache: false });
+  const { ts: bucketStart, ...loss } = history.get('node').loss.at(-1);
+  const ping = history.get('node').ping.at(-1);
+  assert.deepEqual(ping, {
+    ts: bucketStart, ct: null, cu: null, cm: 0, bd: 0, node_1: null, node_2: null, node_3: null, node_4: false
+  });
+  const interval = (DASHBOARD_LATENCY_WINDOW_HOURS * 3600_000 + 1000) / DASHBOARD_LATENCY_WINDOW_POINTS;
+  assert.ok(bucketStart <= ts && ts < bucketStart + interval);
+  assert.deepEqual(loss, {
+    ct: 0.4, cu: 0.5, cm: 0, bd: 5, node_1: 0.001, node_2: 0, node_3: 100, node_4: false
+  });
+});
 
 test('dashboard latency history samples two hours from D1 into at most 20 real points', async () => {
   const miniflare = createMiniflare();

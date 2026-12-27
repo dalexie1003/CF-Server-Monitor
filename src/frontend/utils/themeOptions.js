@@ -6,7 +6,7 @@ export const MAX_THREE_NET_PANEL_COUNT = 8
 
 export const DEFAULT_GLASS_THEME_OPTIONS = Object.freeze({
   appearance_mode: 'auto',
-  accent_color: 'blue',
+  accent_color: 'monochrome',
   main_width: 85,
   blur_value: 5,
   light_surface_alpha: 0.50,
@@ -34,18 +34,20 @@ export const DEFAULT_GLASS_THEME_OPTIONS = Object.freeze({
   custom_footer_text: ''
 })
 
-const palette = (primary) => {
+const palette = (primary, onAccent = '#ffffff') => {
   const rgb = primary.slice(1).match(/../g).map(channel => parseInt(channel, 16)).join(', ')
-  return { primary, rgb, soft: `rgba(${rgb}, 0.14)`, glow: `rgba(${rgb}, 0.32)` }
+  return { primary, onAccent, rgb, soft: `rgba(${rgb}, 0.14)`, glow: `rgba(${rgb}, 0.32)` }
 }
+const darkPalette = (primary, onAccent = '#071527') => palette(primary, onAccent)
 
 export const ACCENT_PRESETS = [
-  { key: 'blue', labelKey: 'accentBlue', light: palette('#2563eb'), dark: palette('#38bdf8') },
-  { key: 'emerald', labelKey: 'accentEmerald', light: palette('#047857'), dark: palette('#34d399') },
-  { key: 'indigo', labelKey: 'accentIndigo', light: palette('#4f46e5'), dark: palette('#a5b4fc') },
-  { key: 'cyan', labelKey: 'accentCyan', light: palette('#0e7490'), dark: palette('#22d3ee') },
-  { key: 'amber', labelKey: 'accentAmber', light: palette('#b45309'), dark: palette('#fbbf24') },
-  { key: 'rose', labelKey: 'accentRose', light: palette('#be123c'), dark: palette('#fb7185') }
+  { key: 'monochrome', labelKey: 'accentMonochrome', light: palette('#18181b'), dark: darkPalette('#f4f4f5', '#111827') },
+  { key: 'blue', labelKey: 'accentBlue', light: palette('#2563eb'), dark: darkPalette('#38bdf8') },
+  { key: 'emerald', labelKey: 'accentEmerald', light: palette('#047857'), dark: darkPalette('#34d399') },
+  { key: 'indigo', labelKey: 'accentIndigo', light: palette('#4f46e5'), dark: darkPalette('#a5b4fc') },
+  { key: 'cyan', labelKey: 'accentCyan', light: palette('#0e7490'), dark: darkPalette('#22d3ee') },
+  { key: 'amber', labelKey: 'accentAmber', light: palette('#b45309'), dark: darkPalette('#fbbf24') },
+  { key: 'rose', labelKey: 'accentRose', light: palette('#be123c'), dark: darkPalette('#fb7185') }
 ]
 
 export const normalizeThemeOptions = (options) =>
@@ -158,8 +160,9 @@ export const resolveGlassThemeOptions = (options) => {
 
 let activeOptions = DEFAULT_GLASS_THEME_OPTIONS
 const activePreset = () => ACCENT_PRESETS.find(preset => preset.key === activeOptions.accent_color) || ACCENT_PRESETS[0]
-const accentVars = ({ primary, soft, rgb, glow }) => ({
+const accentVars = ({ primary, onAccent, soft, rgb, glow }) => ({
   '--accent-primary': primary,
+  '--on-accent': onAccent,
   '--accent-primary-soft': soft,
   '--accent-primary-rgb': rgb,
   '--accent-primary-glow': glow

@@ -46,7 +46,7 @@ const SERVERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS servers (
   "interface" TEXT DEFAULT '',
   reset_day INTEGER DEFAULT 1,
   collect_interval INTEGER DEFAULT 0,
-  report_interval INTEGER DEFAULT 60,
+  report_interval INTEGER DEFAULT 30,
   wss_report_interval INTEGER DEFAULT 2,
   connection_mode TEXT DEFAULT 'auto',
   ping_mode TEXT DEFAULT 'tcp',
@@ -239,9 +239,22 @@ test('旧版纯服务器数组备份仍然可以导入', async () => {
   assert.equal(status, 200);
   assert.equal(data.imported, 1);
   assert.equal(data.settings.imported, false);
-  const row = await db.prepare('SELECT name FROM servers WHERE id = ?')
+  const row = await db.prepare('SELECT name, report_interval FROM servers WHERE id = ?')
     .bind('3f2b1c9d-1111-4222-8333-444455556666').first();
   assert.equal(row.name, 'HK-01');
+  assert.equal(row.report_interval, 30);
+});
+
+test('备份导入时无效上报间隔回退到 30 秒，合法间隔原样写入 D1', async () => {
+  await seedSettings({ is_public: 'true' }, {});
+  const servers = [90, 60, '120', 180, 30].map((report_interval, index) => ({
+    id: `aadadada-bbbb-4ccc-8ddd-00000000000${index}`, name: `Interval-${index}`, report_interval
+  }));
+  const { status, data } = await adminCall({ action: 'import_servers', servers });
+  assert.equal(status, 200);
+  assert.equal(data.imported, servers.length);
+  const { results } = await db.prepare("SELECT report_interval FROM servers WHERE name LIKE 'Interval-%' ORDER BY name").all();
+  assert.deepEqual(results.map(row => row.report_interval), [30, 60, 120, 180, 30]);
 });
 
 test('大批量导入与批量删除使用分片 batch 且不遗漏记录', async () => {
@@ -507,6 +520,7 @@ test('导出 → 导入 → 再导出：设置与服务器保持一致', async (
     { waitUntil() {} }
   );
   const reExported = await reExportedRes.json();
+  assert.deepEqual(reExported.servers.map(server => server.report_interval), [60, 60]);
 
   // 设置必须逐字段一致（含默认值合并后的结果）
   assert.deepEqual(reExported.settings, exported.data.settings);

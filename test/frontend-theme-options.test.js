@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   ACCENT_PRESETS, COLOR_PRESETS, CUSTOM_COLOR_MODES, DEFAULT_GLASS_THEME_OPTIONS,
   DEFAULT_THREE_NET_PANEL_COUNT, MAX_THREE_NET_PANEL_COUNT, MIN_THREE_NET_PANEL_COUNT,
@@ -16,7 +17,7 @@ import {
 test('defaults are immutable, invalid input is ignored and custom settings survive a round trip', () => {
   assert.ok(Object.isFrozen(DEFAULT_GLASS_THEME_OPTIONS))
   const defaults = {
-    appearance_mode: 'auto', accent_color: 'blue', main_width: 85, blur_value: 5,
+    appearance_mode: 'auto', accent_color: 'monochrome', main_width: 85, blur_value: 5,
     light_surface_alpha: 0.5, dark_surface_alpha: 0.5, bg_mask_opacity: 0.15,
     bg_desktop_urls: '', bg_mobile_urls: '', bg_rotation_mode: 'fixed', bg_rotation_minutes: 15,
     bg_poster_url: '', bg_position: 'center', mobile_disable_video_bg: false,
@@ -186,6 +187,47 @@ test('dashboard aliases migrate in both default views without changing admin dis
   assert.equal(resolveDisplayMode({ display_mode: 'map' }), 'bar')
 })
 
+test('首次绘制使用与单色预设一致的主色和文字色，悬停向文字色混合', () => {
+  const css = readFileSync(new URL('../src/frontend/styles/glass.css', import.meta.url), 'utf8')
+  const mono = ACCENT_PRESETS[0]
+  assert.equal(mono.key, 'monochrome')
+  assert.equal(mono.labelKey, 'accentMonochrome')
+  assert.equal(mono.dark.primary, '#f4f4f5')
+  assert.equal(mono.dark.rgb, '244, 244, 245')
+  assert.equal(mono.light.primary, '#18181b')
+  assert.equal(mono.light.rgb, '24, 24, 27')
+  for (const [selector, mode] of [[':root, body:not(.light)', 'dark'], ['body.light', 'light']]) {
+    const block = css.split(selector + ' {')[1].split('}')[0]
+    assert.ok(block.includes('--accent-primary: ' + mono[mode].primary + ';'))
+    assert.ok(block.includes('--accent-primary-rgb: ' + mono[mode].rgb + ';'))
+    assert.ok(block.includes('--on-accent: ' + mono[mode].onAccent + ';'))
+  }
+  const hover = css.match(/\.btn-primary:hover[^{]*\{[^}]*color-mix\(in srgb, var\(--accent-primary\) (\d+)%, var\(--on-accent\)\)/)
+  assert.ok(hover)
+  const weight = Number(hover[1]) / 100
+  assert.ok(weight > 0 && weight < 1)
+  const rgb = hex => hex.slice(1).match(/../g).map(value => parseInt(value, 16) / 255)
+  const luminance = channels => channels.reduce((sum, v, index) => {
+    const linear = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+    return sum + linear * [0.2126, 0.7152, 0.0722][index]
+  }, 0)
+  for (const preset of ACCENT_PRESETS) {
+    for (const mode of ['light', 'dark']) {
+      const fg = rgb(preset[mode].onAccent)
+      const bg = rgb(preset[mode].primary)
+      const mixed = bg.map((value, i) => value * weight + fg[i] * (1 - weight))
+      for (const background of [bg, mixed]) {
+        const [dark, light] = [luminance(fg), luminance(background)].sort((a, b) => a - b)
+        assert.ok((light + 0.05) / (dark + 0.05) >= 4.5, preset.key + ' ' + mode)
+      }
+    }
+  }
+  const drawer = readFileSync(new URL('../src/frontend/components/ThemeConfigDrawer.vue', import.meta.url), 'utf8')
+  const swatch = drawer.match(/\.swatches button\s*\{([^}]+)\}/)[1]
+  assert.match(swatch, /box-shadow: inset 0 0 0 1px rgba\(128, 128, 128, 0\.35\)/)
+  assert.match(swatch, /color: var\(--swatch-fg\)/)
+})
+
 test('glass variables use the active palette, update in place and keep both body rules', t => {
   const original = globalThis.document
   t.after(() => {
@@ -211,12 +253,15 @@ test('glass variables use the active palette, update in place and keep both body
   assert.equal(props['--glass-alpha-light'], '0.72')
   assert.equal(props['--glass-alpha-dark'], '0.23')
   assert.equal(props['--bg-mask-opacity'], '0')
-  assert.equal(props['--accent-primary'], '#38bdf8')
+  assert.equal(props['--accent-primary'], '#f4f4f5')
+  assert.equal(props['--on-accent'], '#111827')
   assert.equal(styles[0].tag, 'style')
   assert.equal(styles[0].id, 'cfsm-glass-theme-vars')
-  assert.match(styles[0].textContent, /body:not\(\.light\)\s*\{[^}]*#38bdf8/)
-  assert.match(styles[0].textContent, /body\.light\s*\{[^}]*#2563eb/)
-  assert.deepEqual(ACCENT_PRESETS.map(item => item.key), ['blue', 'emerald', 'indigo', 'cyan', 'amber', 'rose'])
+  assert.match(styles[0].textContent, /body:not\(\.light\)\s*\{[^}]*#f4f4f5/)
+  assert.match(styles[0].textContent, /body\.light\s*\{[^}]*#18181b/)
+  assert.deepEqual(ACCENT_PRESETS.map(item => item.key), ['monochrome', 'blue', 'emerald', 'indigo', 'cyan', 'amber', 'rose'])
+  assert.equal(ACCENT_PRESETS[1].dark.primary, '#38bdf8')
+  assert.equal(ACCENT_PRESETS[1].light.primary, '#2563eb')
   for (const preset of ACCENT_PRESETS) {
     classes.add('light')
     applyCustomColors({ accent_color: preset.key })
@@ -225,6 +270,12 @@ test('glass variables use the active palette, update in place and keep both body
         classes.delete('light')
         syncGlassThemeAccent()
       }
+      const expectedText = mode === 'light' ? '#ffffff' : preset.key === 'monochrome' ? '#111827' : '#071527'
+      assert.equal(preset[mode].onAccent, expectedText)
+      assert.equal(props['--on-accent'], expectedText)
+      const selector = mode === 'light' ? 'body.light' : 'body:not(.light)'
+      const rule = styles[0].textContent.split(selector)[1].split('}')[0]
+      assert.ok(rule.includes('--on-accent: ' + expectedText + ';'))
       for (const field of ['primary', 'soft', 'glow', 'rgb']) {
         const variable = field === 'primary' ? '--accent-primary' : '--accent-primary-' + field
         assert.ok(preset[mode][field])

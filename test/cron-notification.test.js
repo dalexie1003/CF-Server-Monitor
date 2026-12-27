@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Miniflare } from 'miniflare';
 import worker from '../src/index.js';
+import { handleServersAPI } from '../src/handlers/dashboard.js';
 import { MetricsBroadcaster } from '../src/durable/MetricsBroadcaster.js';
-import { checkOfflineNodes, checkResourceAlerts } from '../src/services/notification.js';
+import { checkExpiringServers, checkOfflineNodes, checkResourceAlerts } from '../src/services/notification.js';
 import { clearAllCaches } from '../src/utils/cache.js';
-import { DEFAULT_NOTIFICATION_TEMPLATE, SITE_FIELDS, loadSiteSettings } from '../src/utils/settings.js';
+import { DEFAULT_NOTIFICATION_TEMPLATE, SITE_FIELDS, getTgNotifyMinutes, loadSiteSettings, normalizeTgNotify } from '../src/utils/settings.js';
 import { RESOURCE_ALERT_COMPACT_RESULT_FORMAT } from '../src/utils/config.js';
 
 const NOW = Date.UTC(2026, 9, 22, 12, 2);
@@ -293,6 +295,140 @@ test('cron keeps weekly rotation skip and does not force refresh without a DO bi
   t.mock.timers.setTime(Date.UTC(2026, 9, 25, 0, 2));
   await worker.scheduled({ cron: '*/1 * * * *' }, { DB: db }, {});
   assert.equal(db.stats.settings, 1);
+});
+
+test('离线阈值支持 1 到 30 分钟，并兼容旧版开关', () => {
+  for (let minutes = 1; minutes <= 30; minutes++) {
+    assert.equal(normalizeTgNotify(minutes), String(minutes));
+    assert.equal(normalizeTgNotify(String(minutes)), String(minutes));
+    assert.equal(getTgNotifyMinutes(String(minutes)), minutes);
+  }
+  for (const value of [true, 'true']) assert.equal(getTgNotifyMinutes(value), 5);
+  for (const value of [false, 'false', null, undefined, '', 0, -1, 1.5, 31, 'invalid']) {
+    assert.equal(normalizeTgNotify(value), '0');
+  }
+});
+
+test('1 分钟离线通知严格超过 60 秒才触发，连续离线不重复通知', async t => {
+  const messages = setup(t);
+  const db = makeDb(makeSettings({ tg_notify: '1', resource_alert_rules: [] }));
+  const check = () => worker.scheduled({ cron: '*/1 * * * *' }, { DB: db }, {});
+  t.mock.timers.tick(MINUTE);
+  await check();
+  assert.deepEqual(db.offlineState, {});
+  assert.equal(messages.length, 0);
+  t.mock.timers.tick(1);
+  await check();
+  assert.deepEqual(db.offlineState, { 'server-1': true });
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].text, /节点离线告警[\s\S]*Server 1/);
+  t.mock.timers.tick(MINUTE);
+  await check();
+  assert.equal(messages.length, 1);
+});
+
+test('首页 50 秒时缓存旧上报，70 秒离线检测仅复核新候选并识别第 60 秒的正常上报', async t => {
+  const messages = setup(t);
+  const settings = makeSettings({ tg_notify: '1', is_public: 'true' });
+  const db = makeDb(settings, [makeServer(1), makeServer(2), makeServer(3), makeServer(4)]);
+  db.timestamps.set('server-3', NOW + 45_000);
+  t.mock.timers.tick(50_000);
+  await handleServersAPI(new Request('https://example.com/api/servers'), { DB: db }, settings);
+  const reads = db.stats.history;
+  await checkOfflineNodes(db, { siteSettings: settings });
+  assert.equal(db.stats.history, reads, '缓存判断全在线时不补查 D1');
+  assert.equal(messages.length, 0);
+  db.offlineState = { 'server-4': true };
+  t.mock.timers.tick(10_000);
+  db.timestamps.set('server-1', Date.now());
+  t.mock.timers.tick(10_000);
+  await checkOfflineNodes(db, { siteSettings: settings });
+  assert.equal(db.stats.history, reads + 2, '在线及已告警的节点不复核');
+  assert.deepEqual(db.offlineState, { 'server-2': true, 'server-4': true });
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].text, /节点离线告警[\s\S]*Server 2/);
+  assert.doesNotMatch(messages[0].text, /Server [134]/);
+});
+
+test('复核 D1 失败时不回退到首页缓存发出离线误报，仍处理已确认的恢复', async t => {
+  const messages = setup(t);
+  t.mock.method(console, 'error', () => {});
+  const settings = makeSettings({ tg_notify: '1', is_public: 'true' });
+  const db = makeDb(settings, [makeServer(1), makeServer(2)]);
+  db.offlineState = { 'server-2': true };
+  db.timestamps.set('server-2', NOW + 45_000);
+  t.mock.timers.tick(50_000);
+  await handleServersAPI(new Request('https://example.com/api/servers'), { DB: db }, settings);
+  const reads = db.stats.history;
+  db.failHistory = true;
+  t.mock.timers.tick(20_000);
+  await checkOfflineNodes(db, { siteSettings: settings });
+  assert.equal(db.stats.history, reads + 1);
+  assert.deepEqual(db.offlineState, {});
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].text, /Server 2/);
+  assert.doesNotMatch(messages[0].text, /Server 1/);
+});
+
+test('启用 1 分钟离线通知后 /api/servers 仍按 5 分钟统计在线数', async t => {
+  setup(t);
+  const settings = makeSettings({ tg_notify: '1', is_public: 'true' });
+  const db = makeDb(settings);
+  for (const [elapsed, online] of [[60_001, 1], [299_999, 1], [300_000, 0]]) {
+    t.mock.timers.setTime(NOW + elapsed);
+    const response = await handleServersAPI(new Request('https://example.com/api/servers'), { DB: db }, settings);
+    const { stats } = await response.json();
+    assert.equal(stats.online, online);
+    assert.equal(stats.offline, 1 - online);
+  }
+});
+
+test('提前 3 天提醒时，非自动续费节点在剩余 3、2、1 天各通知一次', async t => {
+  const messages = setup(t);
+  const db = makeDb(makeSettings({ expire_reminder: '3', expire_notification_time: '12' }), [
+    makeServer(1, { auto_renewal: '0', expire_date: '2026-10-25' })
+  ]);
+  for (const days of [4, 3, 2, 1, 0]) {
+    const before = messages.length;
+    for (let hour = 0; hour < 24; hour++) {
+      t.mock.timers.setTime(Date.UTC(2026, 9, 25 - days, hour));
+      assert.equal(await checkExpiringServers(db, { scheduled: true }), hour === 12);
+      const due = days >= 1 && days <= 3 && hour >= 12;
+      assert.equal(messages.length, before + Number(due));
+    }
+    if (days >= 1 && days <= 3) {
+      assert.match(messages.at(-1).text, /服务器到期提醒/);
+      assert.ok(messages.at(-1).text.includes(`Server 1  剩余${days}天  2026-10-25`));
+    }
+  }
+  assert.equal(messages.length, 3);
+});
+
+test('自动续费写回 D1 后只发一次成功通知，次日不重复且不发到期提醒', async t => {
+  const mf = new Miniflare({
+    modules: true,
+    script: 'export default { fetch() { return new Response("OK"); } }',
+    d1Databases: { DB: 'cron-renewal-test' }
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database('DB');
+  await db.prepare('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)').run();
+  await db.prepare('INSERT INTO settings VALUES (?, ?)').bind('site_options',
+    JSON.stringify(makeSettings({ expire_reminder: '3', expire_notification_time: '12' }))).run();
+  await db.prepare(`CREATE TABLE servers (
+    id TEXT PRIMARY KEY, name TEXT, sort_order INTEGER, auto_renewal TEXT, billing_cycle TEXT, expire_date TEXT
+  )`).run();
+  await db.prepare("INSERT INTO servers VALUES ('node', 'Auto', 0, '1', 'month', '2026-10-25')").run();
+  const messages = setup(t);
+  const readExpiry = () => db.prepare("SELECT expire_date FROM servers WHERE id = 'node'").first('expire_date');
+  for (const date of [21, 22, 23]) {
+    t.mock.timers.setTime(Date.UTC(2026, 9, date, 12));
+    assert.equal(await checkExpiringServers(db, { scheduled: true }), true);
+    assert.equal(await readExpiry(), date === 21 ? '2026-10-25' : '2026-11-25');
+    assert.equal(messages.length, date === 21 ? 0 : 1);
+  }
+  assert.match(messages[0].text, /服务器自动续费成功[\s\S]*Auto  新到期 2026-11-25/);
+  assert.doesNotMatch(messages[0].text, /服务器到期提醒/);
 });
 
 test('offline queries exclude disabled nodes and preserve trigger/recovery deduplication', async t => {

@@ -90,7 +90,7 @@ export async function initDatabase(db) {
           "interface" TEXT DEFAULT '',
           reset_day INTEGER DEFAULT 1,
           collect_interval INTEGER DEFAULT 0,
-          report_interval INTEGER DEFAULT 60,
+          report_interval INTEGER DEFAULT 30,
           wss_report_interval INTEGER DEFAULT 2,
           connection_mode TEXT DEFAULT 'auto',
           ping_mode TEXT DEFAULT 'tcp',
@@ -329,17 +329,17 @@ export async function getMetricsHistory(
   return result;
 }
 
-function normalizeLatencyHistoryValue(value, metricType) {
+function normalizeLatencyHistoryValue(value, metricType, roundPing = Math.round) {
   if (isDisabledProbeMetric(value)) return false;
-  if (value === null || value === undefined || value === '') return null;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
 
   const number = Number(value);
   if (!Number.isFinite(number)) return null;
 
   if (metricType === 'loss') {
-    return Math.max(0, Math.min(100, Math.round(number)));
+    return Math.max(0, Math.min(100, number));
   }
-  return number > 0 ? Math.round(number) : null;
+  return number >= 0 ? roundPing(number) : null;
 }
 
 function buildLatencyHistoryPoint(row, metricType, { includeEmpty = false } = {}) {
@@ -598,16 +598,13 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
   const DISABLED_PROBE_VALUE = 'false';
 
   const parsePing = (val) => {
-    if (isDisabledProbeMetric(val)) return DISABLED_PROBE_VALUE;
-    const num = parseInt(val);
-    return (num > 0) ? num : null;
+    const ping = normalizeLatencyHistoryValue(val, 'ping', Math.trunc);
+    return ping === false ? DISABLED_PROBE_VALUE : ping;
   };
 
   const parseLoss = (val) => {
-    if (isDisabledProbeMetric(val)) return DISABLED_PROBE_VALUE;
-    const num = parseInt(val);
-    if (Number.isNaN(num)) return null;
-    return Math.max(0, Math.min(100, num));
+    const loss = normalizeLatencyHistoryValue(val, 'loss');
+    return loss === false ? DISABLED_PROBE_VALUE : loss;
   };
 
   const insertHistoryRow = async () => {
@@ -809,6 +806,11 @@ function extractTimestampsFromMetricsCache(cache, servers = null) {
   return map;
 }
 
+export function getCachedLatestTimestamps(servers = null) {
+  const { cache, time, ttl } = getLatestMetricsCache();
+  return cache && Date.now() - time < ttl ? extractTimestampsFromMetricsCache(cache, servers) : null;
+}
+
 /**
  * 获取所有服务器的最新上报时间戳（只查 timestamp 一列）。
  * 供离线检测等只需时间戳的场景使用，避免拉取整行 52 列带来的序列化 CPU 开销。
@@ -816,15 +818,15 @@ function extractTimestampsFromMetricsCache(cache, servers = null) {
  * 每台服务器用 rowid 范围在主键索引上定位最新一行，每批最多 LATEST_QUERY_CHUNK_SIZE 台，
  * 通过 db.batch() 合并成一次 D1 往返（注意：D1 的 compound SELECT 项数上限极低，不能用 UNION ALL）。
  * 可传入已筛选的 servers，复用调用方列表并只读取这些节点（包括缓存回退）。
+ * bypassCache 用于告警复核，强制读取 D1，失败时也不回退缓存。
  *
  * @returns {Promise<Map|null>} 成功返回 Map<serverId, timestamp>（可能为空 Map）；
  *   查询失败且无可回退缓存时返回 null，调用方应跳过本次检测，避免误判为全部离线。
  */
-export async function getLatestTimestampsForAllServers(db, { servers = null } = {}) {
-  const now = Date.now();
-  const cacheInfo = getLatestMetricsCache();
-  if (cacheInfo.cache && now - cacheInfo.time < cacheInfo.ttl) {
-    return extractTimestampsFromMetricsCache(cacheInfo.cache, servers);
+export async function getLatestTimestampsForAllServers(db, { servers = null, bypassCache = false } = {}) {
+  if (!bypassCache) {
+    const cached = getCachedLatestTimestamps(servers);
+    if (cached) return cached;
   }
 
   const collected = new Map();
@@ -855,8 +857,11 @@ export async function getLatestTimestampsForAllServers(db, { servers = null } = 
         ).bind(item.startId, item.endId)
       ));
       for (let index = 0; index < chunk.length; index++) {
-        const rows = batchResults[index] && batchResults[index].results;
-        if (rows && rows.length > 0) {
+        const rows = batchResults[index]?.results;
+        if (batchResults[index]?.success === false || !Array.isArray(rows)) {
+          throw new Error('Incomplete timestamp query result');
+        }
+        if (rows.length > 0) {
           collected.set(chunk[index].serverId, rows[0].timestamp);
         }
       }
@@ -864,8 +869,10 @@ export async function getLatestTimestampsForAllServers(db, { servers = null } = 
     return collected;
   } catch (e) {
     console.error('获取所有服务器最新时间戳失败:', e);
+    if (bypassCache) return null;
     // 查询失败时回退到（可能已过期的）完整缓存；无缓存则返回 null 让调用方跳过本次检测，
     // 避免把查询失败误判为全部服务器离线而误发告警
-    return cacheInfo.cache ? extractTimestampsFromMetricsCache(cacheInfo.cache, servers) : null;
+    const { cache } = getLatestMetricsCache();
+    return cache ? extractTimestampsFromMetricsCache(cache, servers) : null;
   }
 }

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { createRenderer, ssrContextKey } from 'vue'
+import { createRenderer, createSSRApp, h, reactive, ssrContextKey } from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import { routeLocationKey, routerKey } from 'vue-router'
 
 const storage = new Map()
@@ -57,8 +59,8 @@ test('usage, latency and loss colors change at the exact thresholds', () => {
   for (const [value, expected] of [[0, green], [59.99, green], [60, yellow], [84.99, yellow], [85, red], [110, red]]) {
     assert.equal(getUsageColor(value), expected)
   }
-  for (const [value, expected] of [[null, neutral], [false, neutral], [-1, neutral], ['bad', neutral], [0, green],
-    [79.99, green], [80, yellow], [179.99, yellow], [180, red]]) {
+  for (const [value, expected] of [[null, red], [false, neutral], [-1, neutral], ['bad', neutral], [0, green],
+    [79.99, green], [80, green], [179.99, green], [180, green], [199.99, green], [200, yellow], [500, yellow]]) {
     assert.equal(getPingColor(value), expected)
   }
   for (const [value, expected] of [[null, neutral], [false, neutral], [0, green], [-1, green], [0.1, yellow], [4.99, yellow], [5, red]]) {
@@ -71,6 +73,7 @@ test('zero latency, disabled probes, empty buckets and timeouts are distinct', (
   for (const [ping, loss, status, text, color] of [
     [0, 0, 'value', '0ms', green],
     ['0', 0, 'value', '0ms', green],
+    [null, undefined, 'timeout', 'TIMEOUT', red],
     [null, 0, 'timeout', 'TIMEOUT', red],
     [undefined, 0, 'no-sample', 'No samples', neutral],
     [null, 100, 'timeout', 'TIMEOUT', red],
@@ -88,6 +91,30 @@ test('zero latency, disabled probes, empty buckets and timeouts are distinct', (
     assert.equal(card.getPingColor(ping, loss), color)
   }
   for (const invalid of [undefined, '', true, Infinity, '5ms']) assert.equal(card.isPingValid(invalid), false)
+})
+
+test('缺失延迟时，部分丢包仅影响颜色，全部丢包和明确超时才显示 TIMEOUT', () => {
+  for (const [ping, loss, status, text, tone, color] of [
+    [undefined, 2, 'no-sample', 'No samples', 'warn', yellow],
+    [undefined, 5, 'no-sample', 'No samples', 'bad', red],
+    [-1, 2, 'no-sample', 'No samples', 'warn', yellow],
+    ['bad', 99, 'no-sample', 'No samples', 'bad', red],
+    [undefined, 100, 'timeout', 'TIMEOUT', 'bad', red],
+    [null, 0, 'timeout', 'TIMEOUT', 'bad', red]
+  ]) {
+    const card = makeCard({ ping_ct: ping, loss_ct: loss })
+    assert.equal(card.getProbeStatus(ping, loss), status)
+    assert.equal(card.formatPingValue(ping, loss), text)
+    assert.equal(dashboard.getPingTone(ping, loss), tone)
+    assert.equal(card.latencySummary.value.text, text)
+    assert.equal(card.latencySummary.value.color, color)
+  }
+})
+
+test('前台在线状态仍使用 5 分钟阈值，独立于离线通知', () => {
+  for (const [elapsed, online] of [[60_001, true], [299_999, true], [300_000, false]]) {
+    assert.equal(makeCard({ report_timestamp: now - elapsed }).isOnline.value, online)
+  }
 })
 
 test('Po0 never pads disabled rows and preserves zero counters in the placeholder', () => {
@@ -223,6 +250,26 @@ test('monthly resets use calendar dates, including month ends, leap days and yea
   assert.equal(left(31, 2026, 4, 29), 1)
   for (const value of [undefined, null, '', 'abc', true, 0, 1.5, -1, 32]) {
     assert.equal(dashboard.calcResetDaysLeft(value, now), null)
+  }
+})
+
+test('八条探针的增量各自成对更新，单侧上报清除旧值，轻量样本保留原始配对', () => {
+  const { mergeServerIncremental } = dashboard
+  for (const key of probeKeys) {
+    const ping = 'ping_' + key
+    const loss = 'loss_' + key
+    const existing = Object.freeze({ [ping]: 20, [loss]: 10 })
+    const next = mergeServerIncremental(existing, { [ping]: 220 })
+    assert.deepEqual(next, { [ping]: 220 })
+    assert.equal(makeCard(next).latencySummary.value.color, yellow)
+    const timeout = mergeServerIncremental({ [ping]: 20, [loss]: null }, { [ping]: null })
+    assert.deepEqual(timeout, { [ping]: null })
+    assert.equal(makeCard(timeout).latencySummary.value.text, 'TIMEOUT')
+    assert.equal(makeCard(timeout).latencySummary.value.color, red)
+    assert.deepEqual(mergeServerIncremental(existing, { [loss]: 2 }), { [loss]: 2 })
+    assert.deepEqual(mergeServerIncremental(existing, { [loss]: 0, [ping]: undefined }), { [loss]: 0 })
+    assert.deepEqual(mergeServerIncremental(existing, { [ping]: 0, [loss]: undefined }), { [ping]: 0 })
+    assert.deepEqual(mergeServerIncremental(existing, { cpu: 50 }), { ...existing, cpu: 50 })
   }
 })
 
@@ -431,6 +478,263 @@ function frontendFixture(t, config, respond) {
   }
   return { mount, requests, sockets, reload, visibility }
 }
+
+// 可复用挂载后的状态，验证异步请求完成后的真实 Vue 模板。
+async function renderComponent(path, props, state, context = {}) {
+  const { default: component } = await vite.ssrLoadModule('/src/frontend/' + path + '.vue')
+  const app = createSSRApp(state ? { ...component, setup: () => state } : component, props)
+  app.provide(routerKey, {})
+  app.component('RouterLink', { render() { return h('a', this.$slots.default()) } })
+  return renderToString(app, context)
+}
+
+test('首页同帧回放和响应式写回都清除上一轮的探测字段', async t => {
+  const { mount } = frontendFixture(t, {}, url => Response.json({
+    servers: url.startsWith(bases[0]) ? [{ id: 'node', ping_ct: 20, loss_ct: 10, ping_cu: 15, loss_cu: 1 }] : []
+  }))
+  const page = await mount('views/Dashboard')
+  const ts = Date.now()
+  const samples = [{ ping_ct: 25, loss_ct: 8 }, { ping_ct: 220, loss_cu: 2 }, { cpu: 50 }].map(data => ({ ts, data }))
+  page.queueUpdates([{ serverId: 'node', samples }], 0, ts)
+  page.runDashboardTick()
+  const server = page.servers[0]
+  assert.equal(server.cpu, 50)
+  assert.equal(server.ping_ct, 220)
+  assert.equal(Object.hasOwn(server, 'loss_ct'), false)
+  assert.equal(server.loss_cu, 2)
+  assert.equal(Object.hasOwn(server, 'ping_cu'), false)
+  assert.equal(makeCard(server).latencySummary.value.color, yellow)
+})
+
+test('地区排在分组前，切换维度后全部节点始终在同一网格内按全局顺序展示', async t => {
+  const { mount } = frontendFixture(t, {}, url => Response.json({
+    servers: url.startsWith(bases[0]) ? nodes : [], sysConfig: { show_price: false }
+  }))
+  const page = await mount('views/Dashboard')
+  assert.equal(page.filterDimension, 'region')
+  assert.deepEqual(page.dimensions.map(item => item.key), ['region', 'group'])
+  assert.deepEqual(page.filterOptions.map(item => item.key), ['all', 'hk', 'us', 'unknown'])
+  const checkFlat = order => {
+    assert.deepEqual(page.sections, [{ key: 'all', servers: page.filteredServers }])
+    assert.equal(page.sections[0].servers.map(s => s.id).join(''), order)
+  }
+  checkFlat('bac')
+  page.currentFilter = 'hk'
+  checkFlat('a')
+  page.setDimension('group')
+  assert.equal(page.currentFilter, 'all')
+  assert.deepEqual(page.filterOptions.map(item => item.key), ['all', 'Edge', 'ungrouped'])
+  page.sortBy = 'cpu'
+  checkFlat('cab')
+  const html = await renderComponent('views/Dashboard', {}, page)
+  assert.equal(html.match(/class="node-grid"/g)?.length, 1)
+  const section = html.match(/<section class="node-section"[^]*?<\/section>/)?.[0]
+  assert.ok(section)
+  assert.doesNotMatch(section, /<h2/)
+  page.currentFilter = 'Edge'
+  checkFlat('ca')
+  page.setDimension('region')
+  assert.equal(page.currentFilter, 'all')
+  checkFlat('cab')
+})
+
+test('卡片与详情负载以三个独立数字展示，保留完整提示、8px 间距与单行截断', async t => {
+  const server = { id: 'node', name: 'Test', load_avg: '0.12, 0.15 0.08' }
+  const { mount } = frontendFixture(t, { site_configs: [{}, {}] }, url =>
+    Response.json(url.includes('/history/') ? [] : server))
+  const page = await mount('views/ServerDetail')
+  for (const [raw, values] of [
+    [server.load_avg, ['0.12', '0.15', '0.08']],
+    ['12.345 1.1 0', ['12.35', '1.10', '0.00']],
+    [null, ['0.00', '0.00', '0.00']]
+  ]) {
+    server.load_avg = raw
+    page.server.load_avg = raw
+    const card = await renderComponent('components/ServerCard', { server })
+    const detail = await renderComponent('views/ServerDetail', {}, page)
+    for (const [html, tag, parts] of [[card, 'div', ['Load', ...values]], [detail, 'dd', values]]) {
+      const block = html.match(new RegExp(`<${tag} class="[^"]*load-values"[^]*?</${tag}>`))?.[0]
+      assert.ok(block?.includes(`title="${parts.join(' ')}"`))
+      assert.deepEqual([...block.matchAll(/<span[^>]*>([^<]*)<\/span>/g)].map(match => match[1]), parts)
+      assert.equal(block.replace(/<[^>]+>|\s/g, ''), parts.join(''))
+    }
+  }
+  const css = readFileSync(new URL('../src/frontend/styles/glass.css', import.meta.url), 'utf8')
+  const loadStyles = css.match(/\.load-values\s*\{([^}]+)\}/)[1]
+  for (const rule of ['white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis', 'font-variant-numeric: tabular-nums']) {
+    assert.ok(loadStyles.includes(rule), rule)
+  }
+  assert.match(css, /\.load-values > span \+ span\s*\{[^}]*margin-inline-start: 8px/)
+})
+
+test('卡片、紧凑卡和表格显示最新探测颜色，详情用同一规则判断平均丢包和延迟', async t => {
+  const { mount } = frontendFixture(t, { site_configs: [{}, {}] }, url =>
+    Response.json(url.includes('/history/') ? [{ timestamp: Date.now(), ping_ct: 20, loss_ct: 5 }] : { id: 'node' }))
+  const page = await mount('views/ServerDetail')
+  for (const [ping, loss, tone, color] of [
+    [199, null, 'good', green], [200, 0, 'warn', yellow], [500, null, 'warn', yellow],
+    [20, 0.1, 'warn', yellow], [20, 4.99, 'warn', yellow], [20, 5, 'bad', red], [null, 0, 'bad', red]
+  ]) {
+    assert.equal(page.latencyTone(ping, loss), 'detail-' + tone)
+    const server = { id: 'node', name: 'Test', ping_ct: ping, loss_ct: loss, ping: [{ ct: 12 }], loss: [{ ct: 0 }] }
+    const value = ping === null ? 'TIMEOUT' : ping + 'ms'
+    for (const component of ['ServerCard', 'ServerCompactCard', 'ServerTable']) {
+      const html = await renderComponent('components/' + component, component === 'ServerTable' ? { servers: [server] } : { server })
+      const element = html.split('>' + value + '<')[0].split('<').at(-1)
+      assert.ok(element.includes('color:' + color), `${component} ${value} ${loss}%: ${element}`)
+    }
+  }
+  assert.equal(page.latencyTone(null), 'detail-bad')
+  assert.equal(page.latencyTone(null, false), 'detail-muted')
+  assert.equal(page.latencyTone(false), 'detail-muted')
+  assert.equal(page.latencyTone(undefined), 'detail-muted')
+  const html = await renderComponent('views/ServerDetail', {}, page)
+  assert.match(html, /<span class="detail-bad"[^>]*>[^<]*20\s*ms/)
+})
+
+test('详情页按原始均值着色，展示值仍按一位小数舍入', async t => {
+  const rows = [0, 1, 2].map(index => ({
+    timestamp: Date.now() - (2 - index) * 60_000,
+    ping_ct: 21, loss_ct: index === 2 ? 0.1 : 0,
+    ping_cu: 31, loss_cu: index === 2 ? 4.9 : 5,
+    ping_cm: index === 2 ? 199.9 : 200, loss_cm: 0
+  }))
+  const { mount } = frontendFixture(t, { site_configs: [{}, {}] }, url =>
+    Response.json(url.includes('/history/') ? rows : { id: 'node' }))
+  const page = await mount('views/ServerDetail')
+  const html = await renderComponent('views/ServerDetail', {}, page)
+  assert.match(html, /<span class="detail-warn"[^>]*>[^<]*21ms/)
+  assert.match(html, /<span class="detail-warn"[^>]*>[^<]*31ms/)
+  assert.match(html, /<span class="detail-good"[^>]*>[^<]*200ms/)
+  assert.equal(html.match(/<b class="detail-warn"[^>]*>0\.0%<\/b>/g)?.length, 2)
+  assert.equal(html.match(/<b class="detail-warn"[^>]*>5\.0%<\/b>/g)?.length, 2)
+})
+
+function renderLatencyPanel(card, props) {
+  return renderComponent('components/ServerLatencyPanel', {
+    hasThreeNetDetails: card.hasThreeNetDetails.value, threeNetDetails: card.threeNetDetails.value,
+    pingList: card.pingList.value, hasPingData: card.hasPingData.value, ...props,
+    getPingColor: card.getPingColor, getLossColor: card.getLossColor, formatPingValue: card.formatPingValue,
+    formatLossValue: card.formatLossValue, isPingValid: card.isPingValid, timeoutText: 'TIMEOUT'
+  })
+}
+
+test('两种回退面板均显示零延迟及仅来自历史的读数，按各自丢包率着色', async () => {
+  const card = makeCard({
+    ping_ct: 0, loss_ct: 0, ping_cu: 0, loss_cu: 5,
+    ping: [{ ts: now, cm: 223 }], loss: [{ ts: now, cm: 1 }]
+  })
+  assert.deepEqual(card.pingList.value.map(({ value, loss }) => [value, loss]), [[0, 0], [0, 5], [223, 1]])
+  for (const variant of ['bar', 'ring']) {
+    const html = await renderLatencyPanel(card, { variant, showThreeNetDetails: false })
+    assert.match(html, /color:var\(--accent-green\)[^>]*>0ms</)
+    assert.match(html, /color:var\(--accent-red\)[^>]*>0ms</)
+    assert.match(html, /color:var\(--accent-yellow\)[^>]*>223ms</)
+  }
+})
+
+test('探测面板用最新丢包率判断延迟，空行文字使用弱化色', async () => {
+  const server = { id: 'node', name: 'Test', ping_ct: 42, loss_ct: 5, ping: [{ ct: 42 }], loss: [{ ct: 0 }] }
+  const card = makeCard(server)
+  const panel = await renderLatencyPanel(card, { showThreeNetDetails: true })
+  const emptyValues = panel.match(/<strong[^>]*>No samples<\/strong>/g)
+  assert.equal(emptyValues.length, 4)
+  for (const value of emptyValues) {
+    assert.ok(value.includes('color:var(--text-muted)'))
+    assert.ok(!value.includes(neutral))
+  }
+  for (const html of [panel, await renderComponent('components/ServerCard', { server })]) {
+    assert.match(html, /color:var\(--accent-red\)[^>]*>42ms</)
+    assert.match(html, /color:var\(--text-muted\)[^>]*>No samples</)
+  }
+})
+
+test('主题抽屉在明暗切换后为每个色块使用自己的前景色', async t => {
+  const { mount } = frontendFixture(t, {}, () => Response.json({}))
+  const drawer = await mount('components/ThemeConfigDrawer')
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'monochrome')
+  for (const mode of ['dark', 'light']) {
+    drawer.draft.appearance_mode = mode
+    const ctx = {}
+    await renderComponent('components/ThemeConfigDrawer', {}, drawer, ctx)
+    const swatches = [...ctx.teleports.body.matchAll(/<button[^>]*--swatch:([^;]+);--swatch-fg:([^;]+);[^>]*>/g)]
+    assert.equal(swatches.length, 7)
+    assert.match(swatches[0][0], /aria-pressed="true"/)
+    assert.equal(swatches[0][1], mode === 'dark' ? '#f4f4f5' : '#18181b')
+    for (const [index, swatch] of swatches.entries()) {
+      assert.equal(swatch[2], mode === 'light' ? '#ffffff' : index === 0 ? '#111827' : '#071527')
+    }
+  }
+  await drawer.cancel()
+})
+
+test('后台单台、批量、安装命令均默认 30 秒，显式配置优先', async t => {
+  const { mount } = frontendFixture(t, {}, () => Response.json({ turnstile_enabled: false, turnstile_login_enabled: false }))
+  document.querySelector = () => null
+  const admin = await mount('views/admin/index')
+  assert.equal(admin.editForm.report_interval, 30)
+  assert.equal(admin.batchEditForm.report_interval, 30)
+  assert.equal(admin.reportInterval, 30)
+  const copy = await mount('views/admin/components/CopyCommandModal', { trans: {} })
+  assert.equal(copy.props.reportInterval, 30)
+  for (const report_interval of [60, 120, 180, 30, null, undefined]) {
+    const server = { id: 'node', report_interval }
+    admin.servers = [server]
+    admin.openEditModal(server)
+    admin.copyCmd(server.id)
+    assert.equal(admin.editForm.report_interval, report_interval ?? 30)
+    assert.equal(admin.reportInterval, report_interval ?? 30)
+  }
+  for (const [report_interval, expected] of [[90, 30], ['90', 30], ['120', 120], [60.5, 30], [0, 30]]) {
+    const server = { id: 'node', report_interval }
+    admin.servers = [server]
+    admin.openEditModal(server)
+    admin.copyCmd(server.id)
+    assert.equal(admin.editForm.report_interval, expected)
+    assert.equal(admin.reportInterval, expected)
+  }
+})
+
+test('已有的 4 和 11 分钟设置按序补入下拉菜单并选中，切换后移除旧选项', async t => {
+  const { mount } = frontendFixture(t, {}, () => Response.json({}))
+  const settings = reactive({ tg_notify: '4' })
+  const { default: trans } = await vite.ssrLoadModule('/src/frontend/locales/en.js')
+  const props = { trans, passwordVisible: {}, settings }
+  const path = 'views/admin/components/SettingsPanel'
+  const panel = await mount(path, props)
+  const presets = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 15, 20, 30]
+  for (const value of ['4', '11', '5', '0', '31', '1.5', 'invalid']) {
+    settings.tg_notify = value
+    const extra = ['4', '11'].includes(value)
+    const expected = extra ? [...presets, Number(value)].sort((a, b) => a - b) : presets
+    assert.deepEqual(panel.offlineNotifyOptions.map(item => item.value), expected.map(String))
+    if (extra) {
+      const html = await renderComponent(path, props, panel)
+      assert.match(html, new RegExp('<option value="' + value + '" selected'))
+    }
+  }
+})
+
+test('后台离线通知选项包含 1/2/3 分钟，站点和节点设置一致且保留已有分钟数', async t => {
+  const { mount } = frontendFixture(t, {}, () => Response.json({ turnstile_enabled: false, turnstile_login_enabled: false }))
+  document.querySelector = () => null
+  const admin = await mount('views/admin/index')
+  const settings = { tg_notify: '1', tg_bot_token: 'test' }
+  const panel = await mount('views/admin/components/SettingsPanel', { trans: {}, passwordVisible: {}, settings })
+  assert.deepEqual(panel.offlineNotifyOptions.map(item => item.value),
+    ['0', '1', '2', '3', '5', '6', '7', '8', '9', '10', '15', '20', '30'])
+  const modal = await mount('views/admin/components/EditServerModal', { trans: {}, editForm: {}, settings })
+  assert.equal(modal.hasNodeNotificationOptions, true)
+  for (const normalize of [admin.normalizeTgNotifySetting, modal.normalizeTgNotifySetting]) {
+    for (let i = 1; i <= 30; i++) {
+      assert.equal(normalize(i), String(i))
+      assert.equal(normalize(String(i)), String(i))
+    }
+    for (const value of [true, 'true']) assert.equal(normalize(value), '5')
+    for (const value of [0, '0', false, 'false', null, '', -1, 1.2, 31]) assert.equal(normalize(value), '0')
+  }
+})
 
 test('多站各自订阅、限时，隐藏价格不查汇率，访客偏好保存后即时生效', async t => {
   const { mount, requests, sockets, visibility } = frontendFixture(t, {

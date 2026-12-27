@@ -47,7 +47,10 @@
               <strong>{{ metric.text }}</strong>
             </div>
             <div class="usage-track"><i :style="{ width: metric.width }"></i></div>
-            <div v-if="metric.key === 'cpu'" class="resource-info truncate" :title="loadText">{{ loadText }}</div>
+            <div v-if="metric.key === 'cpu'" class="resource-info load-values" :title="loadText">
+              <span>{{ loadLabel }}</span>
+              <span v-for="(value, index) in loadValues" :key="index">{{ value }}</span>
+            </div>
             <div v-else-if="metric.key === 'ram'" class="resource-info memory">
               <span class="truncate" :title="ramUsageText">{{ ramUsageText }}</span>
               <small v-if="hasSwapData" class="swap" :title="swapTitle" :aria-label="swapTitle">
@@ -89,8 +92,7 @@
               <span v-if="row.averageLoss > 0" class="loss" :style="{ color: getLossColor(row.averageLoss) }">
                 {{ formatLossValue(row.averageLoss) }}
               </span>
-              <strong :style="{ color: getProbeStatus(row.latestPing, row.latestLoss) === 'no-sample'
-                ? 'var(--text-muted)' : getPingColor(row.latestPing, row.latestLoss) }">
+              <strong :style="{ color: getPingColor(row.latestPing, row.latestLoss, 'var(--text-muted)') }">
                 {{ formatPingValue(row.latestPing, row.latestLoss) }}
               </strong>
             </div>
@@ -145,14 +147,13 @@ const {
   expireDateTitle, tagList, hasPublicIPv4, hasPublicIPv6, usageMetrics, cpuCores, loadAvg, hasSwapData,
   swapPercent, ramUsageText, diskUsageText, resetDaysLeft, trafficLimitSummary, trafficLimitText,
   netInSpeed, netOutSpeed, totalRx, totalTx, threeNetPanelCount, hasEnabledPingDisplay,
-  threeNetDetails, formatLossValue, formatPingValue, getProbeStatus, getPingColor, getLossColor,
+  threeNetDetails, formatLossValue, formatPingValue, getPingColor, getLossColor,
   connectionsSummary, offlineDurationText, lastReportedText, priceText, remainingValueInfo, formatBytes
 } = useServerCardData(props)
 
-const loadText = computed(() => {
-  const label = trans.value.loadLabel || (isZh.value ? '负载' : 'Load')
-  return `${label} ${loadAvg.value.map(value => value.toFixed(2)).join(' ')}`
-})
+const loadLabel = computed(() => trans.value.loadLabel || (isZh.value ? '负载' : 'Load'))
+const loadValues = computed(() => loadAvg.value.map(value => value.toFixed(2)))
+const loadText = computed(() => [loadLabel.value, ...loadValues.value].join(' '))
 const swapTitle = computed(() => `${trans.value.swapLabel || trans.value.swap || 'Swap'} ${swapPercent.value.toFixed(1)}%`)
 const resetText = computed(() => (trans.value.trafficResetDays || (isZh.value ? '距重置 {days} 天' : 'Reset in {days}d'))
   .replace('{days}', resetDaysLeft.value))

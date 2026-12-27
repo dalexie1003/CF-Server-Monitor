@@ -50,6 +50,7 @@ export default {
   modeLight: "Clair",
   modeDark: "Sombre",
   accentColor: "Couleur d’accentuation",
+  accentMonochrome: "Monochrome",
   accentBlue: "Bleu",
   accentEmerald: "Émeraude",
   accentIndigo: "Indigo",

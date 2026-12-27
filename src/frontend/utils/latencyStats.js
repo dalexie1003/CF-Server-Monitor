@@ -23,7 +23,7 @@ export function parseProbeMetric(value) {
   return Number.isFinite(number) && number >= 0 ? number : undefined
 }
 
-const mean = (sum, count) => count ? Math.round(sum / count * 10) / 10 : null
+const roundMean = value => value === null ? null : Math.round(value * 10) / 10
 
 export function computeLatencySummary(historyRows, server, lineLabels = {}) {
   const rows = Array.isArray(historyRows) ? historyRows : []
@@ -92,12 +92,14 @@ export function computeLatencySummary(historyRows, server, lineLabels = {}) {
 
     const label = [lineLabels?.[key], lineLabels?.[configNameKey], lineLabels?.[field], server?.[configNameKey]]
       .find(value => typeof value === 'string' && value.trim())?.trim() || defaultLabel
+    const rawAvg = sampleCount ? sum / sampleCount : null
+    const rawAvgLoss = lossCount ? lossSum / lossCount : null
     lines.push({
       key, field, lossField, label,
-      avg: mean(sum, sampleCount),
+      avg: roundMean(rawAvg), rawAvg,
       min: sampleCount ? min : null,
       max: sampleCount ? max : null,
-      avgLoss: mean(lossSum, lossCount),
+      avgLoss: roundMean(rawAvgLoss), rawAvgLoss,
       latestPing, sampleCount, timeoutCount, lossTimeoutCount,
       hasPingSamples: sampleCount > 0,
       hasLossSamples: lossCount > 0

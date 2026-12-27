@@ -80,7 +80,9 @@
             </div>
             <div>
               <dt>{{ trans.loadAvg }}</dt>
-              <dd>{{ server.load_avg || '0.00 0.00 0.00' }}</dd>
+              <dd class="load-values" :title="loadValues.join(' ')">
+                <span v-for="(value, index) in loadValues" :key="index">{{ value }}</span>
+              </dd>
             </div>
             <div>
               <dt>{{ trans.realtimeSpeed }}</dt>
@@ -155,8 +157,8 @@
             <div class="detail-chart-header">
               <h2>{{ trans.loadAvgMonitor }}</h2>
               <div class="detail-readings">
-                <span v-for="(load, index) in parseLoadAvg(server.load_avg)" :key="index">
-                  {{ [trans.load1m, trans.load5m, trans.load15m][index] }} <b>{{ load.toFixed(2) }}</b>
+                <span v-for="(load, index) in loadValues" :key="index">
+                  {{ [trans.load1m, trans.load5m, trans.load15m][index] }} <b>{{ load }}</b>
                 </span>
               </div>
               <ChartExpandButton :expanded="isChartExpanded('load')" @toggle="toggleChartExpanded('load')" />
@@ -256,7 +258,7 @@
             <ul class="detail-summary" :aria-label="trans.latencySummaryTitle || 'Latency Summary'">
               <li v-for="line in pingLines" :key="line.key">
                 <b>{{ line.label }}</b> ·
-                <span :class="latencyTone(line.avg)">
+                <span :class="latencyTone(line.rawAvg ?? line.avg, line.rawAvgLoss ?? line.avgLoss)">
                   {{ trans.latencyAvg || (isChinese ? '均' : 'Avg') }}
                   {{ line.avg === null ? trans.timeout || (isChinese ? '超时' : 'Timeout') : formatLatencyMs(line.avg) }}
                 </span>
@@ -265,7 +267,7 @@
                   <span>/ {{ trans.latencyMax || (isChinese ? '最大' : 'Max') }} {{ formatLatencyMs(line.max) }}</span>
                 </template>
                 <span v-if="line.hasLossSamples || line.lossTimeoutCount > 0">/ {{ trans.latencyAvgLoss || (isChinese ? '丢包' : 'Loss') }}
-                  <b :class="lossTone(line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
+                  <b :class="lossTone(line.rawAvgLoss ?? line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
                 </span>
               </li>
             </ul>
@@ -279,7 +281,7 @@
             </div>
             <ul class="detail-summary">
               <li v-for="line in lossLines" :key="line.key">
-                {{ line.label }} <b :class="lossTone(line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
+                {{ line.label }} <b :class="lossTone(line.rawAvgLoss ?? line.avgLoss)">{{ formatLoss(line.avgLoss) }}</b>
               </li>
             </ul>
             <div class="detail-chart-body"><canvas ref="lossChartRef"></canvas></div>
@@ -321,7 +323,7 @@ import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal
 import { fetchServerDetail, fetchAllHistory, fetchConfig, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
 import { isAdminLoggedIn } from '../utils/http'
 import { reloadForTurnstile } from '../utils/turnstile'
-import { getTrafficUsageBytes } from '../composables/useServerCardData'
+import { getPingTone, getTrafficUsageBytes, parseLoadAvg } from '../composables/useServerCardData'
 import { LONG_TERM_YEARS } from '../utils/finance.js'
 import { getPublicAssetUrl, hasMultipleApiBases, hasConfiguredApiBase } from '../utils/config.js'
 import { ADMIN_ENTRY_URL } from '../router/adminEntryUrl.js'
@@ -395,9 +397,12 @@ const formatMiB = value => formatBytes(value * 1024 ** 2)
 const formatLatencyMs = value => `${Math.round(value * 10) / 10}ms`
 
 const usageTone = value => value >= 85 ? 'detail-bad' : value >= 60 ? 'detail-warn' : 'detail-good'
-const latencyTone = value => value === null || value >= PING.WARNING_THRESHOLD
-  ? 'detail-bad' : value >= PING.GOOD_THRESHOLD ? 'detail-warn' : 'detail-good'
-const lossTone = value => value === null || value >= 5 ? 'detail-bad' : value > 0 ? 'detail-warn' : 'detail-good'
+const latencyTone = (value, loss = null) => {
+  // 详情已过滤无样本线路，均值和丢包均为空时表示只有超时记录。
+  if (value === null && loss === null) return 'detail-bad'
+  return `detail-${getPingTone(value, loss)}`
+}
+const lossTone = value => value === null || value >= PING.HIGH_LOSS_PERCENT ? 'detail-bad' : value > 0 ? 'detail-warn' : 'detail-good'
 const formatLoss = value => value === null ? trans.value.timeout || 'Timeout' : value.toFixed(1) + '%'
 
 watch(showLoginModal, show => {
@@ -689,14 +694,7 @@ const safeDestroyCharts = () => {
   } catch (e) { /* ignore */ }
 }
 
-const parseLoadAvg = (loadAvgStr) => {
-  if (!loadAvgStr) return [0, 0, 0]
-  const parts = String(loadAvgStr).trim().split(/\s+/)
-  const load1 = parseFloat(parts[0]) || 0
-  const load5 = parseFloat(parts[1]) || 0
-  const load15 = parseFloat(parts[2]) || 0
-  return [load1, load5, load15]
-}
+const loadValues = computed(() => parseLoadAvg(server.value.load_avg).map(value => value.toFixed(2)))
 
 const formatUptime = (bootTime) => {
   const bootTimeMs = normalizeMetricTimestamp(bootTime)
@@ -1916,6 +1914,7 @@ onUnmounted(() => {
 }
 
 .detail-summary span { white-space: nowrap; }
+.detail-content .detail-muted { color: var(--text-muted); }
 .detail-content .detail-good { color: var(--semantic-green, var(--accent-green, #21bd8c)); }
 .detail-content .detail-warn { color: var(--semantic-yellow, var(--accent-yellow, #e7a333)); }
 .detail-content .detail-bad { color: var(--semantic-red, var(--accent-red, #ef646a)); }

@@ -87,7 +87,7 @@ export default defineConfig({
   },
   server: {
     https: true,
-    port: 5173,
+    port: 5180,
     proxy: {
       '/api': createWorkerProxy(),
       '/admin/api': createWorkerProxy(),

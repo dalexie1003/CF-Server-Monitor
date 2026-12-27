@@ -50,6 +50,7 @@ export default {
   modeLight: "Terang",
   modeDark: "Gelap",
   accentColor: "Warna aksen",
+  accentMonochrome: "Monokrom",
   accentBlue: "Biru",
   accentEmerald: "Zamrud",
   accentIndigo: "Nila",

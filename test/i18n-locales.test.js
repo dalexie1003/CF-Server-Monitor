@@ -18,6 +18,13 @@ for (const code of LANGUAGE_CODES) {
 const baseKeys = Object.keys(locales[DEFAULT_LANGUAGE]).sort()
 const placeholdersOf = (value) => [...String(value).matchAll(/\{[^{}]+\}/g)].map((match) => match[0]).sort()
 
+test('七种语言均提供极简黑白强调色名称', () => {
+  assert.deepEqual(Object.fromEntries(LANGUAGE_CODES.map(code => [code, locales[code].accentMonochrome])), {
+    zh: '极简黑白', 'zh-TW': '極簡黑白', en: 'Monochrome', ja: 'モノクロ',
+    es: 'Monocromo', fr: 'Monochrome', id: 'Monokrom'
+  })
+})
+
 test('locale files expose the same keys as the default locale', () => {
   for (const code of LANGUAGE_CODES) {
     assert.deepEqual(Object.keys(locales[code]).sort(), baseKeys, `locale "${code}" keys differ from ${DEFAULT_LANGUAGE}`)

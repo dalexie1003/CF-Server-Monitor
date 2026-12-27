@@ -182,6 +182,7 @@
 import { computed, ref, watch } from 'vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import { hasInvalidInstanceChars } from '../../../utils/instance-command.js'
+import { DEFAULT_REPORT_INTERVAL } from '../../../utils/constants.js'
 
 const props = defineProps({
   trans: { type: Object, required: true },
@@ -195,7 +196,7 @@ const props = defineProps({
   installInstance: { type: String, default: '' },
   pingSource: { type: String, default: '' },
   collectInterval: { type: [Number, String], default: 0 },
-  reportInterval: { type: [Number, String], default: 60 },
+  reportInterval: { type: [Number, String], default: DEFAULT_REPORT_INTERVAL },
   wssReportInterval: { type: [Number, String], default: 2 },
   connectionMode: { type: String, default: 'auto' },
   pingMode: { type: String, default: 'tcp' },

@@ -50,6 +50,7 @@ export default {
   modeLight: "浅色",
   modeDark: "深色",
   accentColor: "强调色",
+  accentMonochrome: "极简黑白",
   accentBlue: "天蓝",
   accentEmerald: "翡翠绿",
   accentIndigo: "靛蓝",

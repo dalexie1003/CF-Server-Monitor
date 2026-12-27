@@ -69,6 +69,7 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
   let liveSocket = null
   let unlimitedSocket = null
   try {
+    assert.equal(vite.config.server.port, 5180, '本地 Vite 开发端口')
     const statuses = []
     const timeouts = []
     liveSocket = createLiveSocket('all', {

@@ -30,17 +30,31 @@ test('多线路独立统计，均值保留一位小数，极值保留精度，�
       {
         key: 'ct', field: 'ping_ct', lossField: 'loss_ct', label: 'CT',
         avg: 11.2, min: 10.125, max: 12.37, avgLoss: 0.7, latestPing: 88,
+        rawAvg: (12.37 + 10.125) / 2, rawAvgLoss: 2 / 3,
         sampleCount: 2, timeoutCount: 1, lossTimeoutCount: 0, hasPingSamples: true, hasLossSamples: true
       },
       {
         key: 'node_2', field: 'ping_node_2', lossField: 'loss_node_2', label: 'Node 2',
         avg: 30, min: 20, max: 40, avgLoss: 2.2, latestPing: 40,
+        rawAvg: 30, rawAvgLoss: 2.2,
         sampleCount: 2, timeoutCount: 1, lossTimeoutCount: 1, hasPingSamples: true, hasLossSamples: true
       }
     ],
     hasPingData: true,
     hasLossData: true
   })
+})
+
+test('均值展示保留一位小数，同时提供未舍入的着色值', () => {
+  const { lines } = computeLatencySummary([
+    { ping_ct: 200, loss_ct: 0, loss_cu: 5 },
+    { ping_ct: 200, loss_ct: 0, loss_cu: 5 },
+    { ping_ct: 199.9, loss_ct: 0.1, loss_cu: 4.9 }
+  ])
+  assert.deepEqual(lines.map(({ avg, avgLoss, rawAvg, rawAvgLoss }) => [avg, avgLoss, rawAvg, rawAvgLoss]), [
+    [200, 0, 599.9 / 3, 0.1 / 3],
+    [null, 5, null, 14.9 / 3]
+  ])
 })
 
 test('数值和字符串零均参与延迟、丢包率计算', () => {
@@ -59,6 +73,7 @@ test('只有超时的历史仍显示线路，实时成功值只更新 latestPing
   assert.deepEqual(summary.lines, [{
     key: 'cm', field: 'ping_cm', lossField: 'loss_cm', label: 'CM',
     avg: null, min: null, max: null, avgLoss: null, latestPing: 23,
+    rawAvg: null, rawAvgLoss: null,
     sampleCount: 0, timeoutCount: 2, lossTimeoutCount: 0, hasPingSamples: false, hasLossSamples: false
   }])
 })

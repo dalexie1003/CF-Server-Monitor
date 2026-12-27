@@ -45,7 +45,8 @@
                   <span>{{ trans.accentColor }}</span>
                   <div class="swatches" role="group" :aria-label="trans.accentColor">
                     <button v-for="preset in ACCENT_PRESETS" :key="preset.key" type="button"
-                      :style="{ '--swatch': preset[resolvedTheme].primary }" :title="trans[preset.labelKey]"
+                      :style="{ '--swatch': preset[resolvedTheme].primary, '--swatch-fg': preset[resolvedTheme].onAccent }"
+                      :title="trans[preset.labelKey]"
                       :aria-label="trans[preset.labelKey]" :aria-pressed="draft.accent_color === preset.key"
                       @click="draft.accent_color = preset.key">
                       <svg v-if="draft.accent_color === preset.key" width="14" height="14" viewBox="0 0 16 16"
@@ -454,12 +455,13 @@ input[role=switch]:checked { background: var(--accent-primary); }
 input[role=switch]:checked::before { transform: translateX(15px); background: var(--on-accent); }
 input[role=switch]:disabled { opacity: 0.5; cursor: default; }
 .overview-items { padding-left: 14px; border-left: 2px solid var(--glass-border); color: var(--text-secondary); }
-.swatches { gap: 8px; }
+.swatches { gap: 8px; flex-wrap: wrap; }
 .swatches button {
   width: 24px;
   height: 24px;
   background: var(--swatch);
-  color: var(--on-accent);
+  color: var(--swatch-fg);
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.35);
   display: grid;
   place-items: center;
   border: none;

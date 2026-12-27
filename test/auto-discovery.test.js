@@ -60,7 +60,7 @@ function createFakeDb(initialServers = [], siteOptions = null) {
         if (text.includes('INSERT INTO servers')) {
           if (state.failInsert) throw new Error('D1_ERROR');
           // 测试替身：只用于 discoverServer 流程，SQL 本身由 test/server-insert-sql.test.js 用真实 D1 覆盖。
-          const [, id, name, server_group, region, iface, timestamp] = args;
+          const [, id, name, server_group, region, iface, report_interval, timestamp] = args;
           const usedPartitionIds = new Set(
             servers.map(server => Number(server.history_partition_id)).filter(pid => pid > 0)
           );
@@ -82,6 +82,7 @@ function createFakeDb(initialServers = [], siteOptions = null) {
             server_group,
             region,
             interface: iface,
+            report_interval,
             sort_order,
             history_partition_id,
             timestamp
@@ -163,8 +164,30 @@ test('discoverServer creates a server when no server matches the name', async ()
   assert.equal(db.servers.length, 1);
   assert.equal(db.servers[0].name, 'web-01');
   assert.equal(db.servers[0].server_group, 'Default');
+  assert.equal(db.servers[0].report_interval, 30);
   assert.equal(db.servers[0].history_partition_id, 1);
   assert.equal(db.servers[0].sort_order, 0);
+});
+
+test('insertServerWithPartition only retries missing columns and propagates a second failure', async () => {
+  for (const [message, retries] of [['D1_ERROR: table servers has no column named report_interval', 1], ['disk full', 0]]) {
+    let attempts = 0;
+    let upgrades = 0;
+    const db = {
+      prepare(sql) {
+        if (sql.startsWith('PRAGMA')) {
+          upgrades++;
+          return { all: async () => ({ results: [{ name: 'billing_cycle' }] }) };
+        }
+        if (sql.startsWith('ALTER TABLE')) return { run: async () => ({ success: true }) };
+        assert.match(sql, /INSERT INTO servers/);
+        return { bind: () => ({ run: async () => { attempts++; throw new Error(message); } }) };
+      }
+    };
+    await assert.rejects(insertServerWithPartition(db, { id: 'x', name: 'X' }), { message });
+    assert.equal(attempts, 1 + retries);
+    assert.equal(upgrades, retries);
+  }
 });
 
 test('insertServerWithPartition only treats changes===0 as no free partition', async () => {

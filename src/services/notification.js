@@ -1,4 +1,4 @@
-import { getLatestTimestampsForAllServers } from '../database/schema.js';
+import { getCachedLatestTimestamps, getLatestTimestampsForAllServers } from '../database/schema.js';
 import { clearServersListCache, getAllServers } from '../utils/cache.js';
 import {
   DEFAULT_NOTIFICATION_TEMPLATE,
@@ -1199,7 +1199,8 @@ export async function checkOfflineNodes(db, options = {}) {
     const servers = (await getAllServers(db)).filter(server => server.offline_notify_disabled !== '1');
     if (servers.length === 0) return;
 
-    const latestTimestampsMap = await getLatestTimestampsForAllServers(db, { servers });
+    const cached = getCachedLatestTimestamps(servers);
+    const latestTimestampsMap = cached ?? await getLatestTimestampsForAllServers(db, { servers, bypassCache: true });
     if (!latestTimestampsMap) {
       // 获取失败时跳过本次检测，避免把所有服务器误判为离线
       debug('[Cron] 获取最新上报时间戳失败，跳过本次离线检测');
@@ -1221,27 +1222,29 @@ export async function checkOfflineNodes(db, options = {}) {
 
     const now = Date.now();
     const offlineThreshold = tgNotifyMinutes * 60 * 1000;
+    const isOffline = (timestamps, id) => !timestamps.has(id) || now - timestamps.get(id) > offlineThreshold;
+    const candidates = [];
     const offlineNodes = [];
     const recoveredNodes = [];
 
     for (const s of servers) {
-      const hasLatestReport = latestTimestampsMap.has(s.id);
-      const lastReportTime = latestTimestampsMap.get(s.id);
-
-      let isOffline = true;
-      if (hasLatestReport) {
-        isOffline = now - lastReportTime > offlineThreshold;
-      }
-
-      if (isOffline && !alertState[s.id]) {
-        offlineNodes.push({
-          name: s.name,
-          lastReportTime
-        });
-        alertState[s.id] = true;
-      } else if (!isOffline && alertState[s.id]) {
+      if (isOffline(latestTimestampsMap, s.id)) {
+        if (!alertState[s.id]) candidates.push(s);
+      } else if (alertState[s.id]) {
         recoveredNodes.push(s);
         delete alertState[s.id];
+      }
+    }
+
+    // 首页缓存可能比最近一次上报更早。只复核缓存中即将首次告警的节点。
+    const confirmed = cached && candidates.length
+      ? await getLatestTimestampsForAllServers(db, { servers: candidates, bypassCache: true })
+      : latestTimestampsMap;
+    if (confirmed) {
+      for (const s of candidates) {
+        if (!isOffline(confirmed, s.id)) continue;
+        offlineNodes.push({ name: s.name, lastReportTime: confirmed.get(s.id) });
+        alertState[s.id] = true;
       }
     }
 

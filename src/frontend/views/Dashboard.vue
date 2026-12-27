@@ -91,7 +91,6 @@
         />
         <template v-else>
           <section v-for="group in sections" :key="group.key" class="node-section">
-            <h2 v-if="group.heading">{{ group.heading }} <span class="count">{{ group.servers.length }}</span></h2>
             <div class="node-grid" :class="{ compact: currentView === 'compact' }">
               <component
                 :is="currentView === 'compact' ? ServerCompactCard : ServerCard"
@@ -168,7 +167,7 @@ import ServerTable from '../components/ServerTable.vue'
 import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
 import Footer from '../components/Footer.vue'
 import {
-  DEFAULT_SERVER_CARD_CONFIG, filterAndSortServers, mergeServerIncremental,
+  DEFAULT_SERVER_CARD_CONFIG, filterAndSortServers, applyServerIncremental,
   normalizeGlassDashboardView, resolveDashboardThemeOptions, serverFilterKey
 } from '../composables/useServerCardData.js'
 import {
@@ -300,11 +299,11 @@ const offlineCountText = computed(() => {
 
 const searchQuery = ref('')
 const sortBy = ref('default')
-const filterDimension = ref('group')
+const filterDimension = ref('region')
 const currentFilter = ref('all')
 const dimensions = computed(() => [
-  { key: 'group', label: trans.value.filterByGroup || (isZh.value ? '按分组' : 'By group') },
-  { key: 'region', label: trans.value.filterByRegion || (isZh.value ? '按地区' : 'By region') }
+  { key: 'region', label: trans.value.filterByRegion || (isZh.value ? '按地区' : 'By region') },
+  { key: 'group', label: trans.value.filterByGroup || (isZh.value ? '按分组' : 'By group') }
 ])
 function setDimension(dimension) {
   if (filterDimension.value === dimension) return
@@ -340,17 +339,7 @@ const filteredServers = computed(() => filterAndSortServers(servers.value, {
   searchQuery: searchQuery.value, filterDimension: filterDimension.value,
   currentFilter: currentFilter.value, sortBy: sortBy.value, now: now.value
 }))
-const sections = computed(() => {
-  const flat = [{ key: 'all', servers: filteredServers.value }]
-  if (filterDimension.value !== 'group' || currentFilter.value !== 'all') return flat
-  const groups = new Map()
-  for (const server of filteredServers.value) {
-    const key = serverFilterKey(server, 'group')
-    if (!groups.has(key)) groups.set(key, { key, heading: groupLabel(key), servers: [] })
-    groups.get(key).servers.push(server)
-  }
-  return groups.size > 1 ? [...groups.values()] : flat
-})
+const sections = computed(() => [{ key: 'all', servers: filteredServers.value }])
 
 const apiIndexOf = server => multiSite ? bases.indexOf(server.source) : 0
 const serverKey = server => `${apiIndexOf(server)}:${server.id}`
@@ -414,10 +403,10 @@ function runDashboardTick() {
     // 定时器轻微抖动时仍按整秒推进，避免 1001ms 的首帧吞掉下一秒的样本。
     buffer.cursor += Math.max(1, Math.floor(elapsed / TICK_MS)) * TICK_MS
     let count = 0
-    let patch = {}
+    const patch = {}
     for (const sample of buffer.samples) {
       if (sample.ts >= buffer.cursor && buffer.samples.length - count <= MAX_BUFFER_SAMPLES) break
-      patch = mergeServerIncremental(patch, sample.data)
+      applyServerIncremental(patch, sample.data)
       count++
     }
     if (count > 0) {
@@ -428,7 +417,7 @@ function runDashboardTick() {
         report_timestamp: last.reportTs, last_updated: last.reportTs,
         timestamp: last.ts, sample_timestamp: last.ts, current_timestamp: current
       }
-      Object.assign(server, mergeServerIncremental(server, patch, timing))
+      applyServerIncremental(server, patch, timing)
       buffer.samples.splice(0, count)
     } else {
       server.current_timestamp = current
@@ -656,10 +645,6 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--primary); 
 .filter-name { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .filter-items img { width: 19px; height: 14px; border-radius: 3px; object-fit: cover; }
 .count { padding: 1px 6px; border-radius: 99px; background: var(--subtle); font-size: 11px; font-weight: 600; line-height: 16px; }
-.node-section + .node-section { margin-top: 26px; }
-.node-section h2 { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 600; margin: 0 0 12px; overflow-wrap: anywhere; }
-.node-section h2::after { content: ''; flex: 1; height: 1px; background: var(--line); }
-.node-section .count { color: var(--secondary); }
 .node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 18px; }
 .node-grid.compact { gap: 12px; }
 .dashboard-modal { width: min(560px, calc(100% - 28px)); max-height: 88vh; padding: 0; margin: auto; color: inherit; background: var(--solid); }

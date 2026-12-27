@@ -18,14 +18,16 @@ import {
 
 const PROBE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 
-// REST 接口中，丢包值为 null 表示该探针没有可用样本；此时隐藏对应的延迟和丢包字段。
+// 旧版探针可能只上报延迟。丢包率为空时保留有效延迟，隐藏空探针。
 export function omitNullLossProbeFields(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
   const result = { ...item };
   for (const field of PROBE_FIELDS) {
     if (result[`loss_${field}`] === null) {
       delete result[`loss_${field}`];
-      delete result[`ping_${field}`];
+      const ping = result[`ping_${field}`];
+      const value = typeof ping === 'string' && ping.trim() ? Number(ping) : ping;
+      if (!Number.isFinite(value) || value < 0) delete result[`ping_${field}`];
     }
   }
   return result;

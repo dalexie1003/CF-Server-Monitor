@@ -1,5 +1,7 @@
 import { saveSiteOptions, debug, getSettingByKey } from '../utils/settings.js';
 import { getAllServers, clearServersListCache } from '../utils/cache.js';
+import { DEFAULT_REPORT_INTERVAL } from '../utils/agentConfig.js';
+import { addServerColumns } from './updateDatabase.js';
 
 export const HISTORY_PARTITION_MULTIPLIER = 10000000000000;
 export const HISTORY_MAX_PARTITION_ID = 900;
@@ -110,16 +112,25 @@ const SERVER_INSERT_SQL = `
     FROM pref
   )
   INSERT INTO servers
-    (id, name, server_group, region, "interface", sort_order, history_partition_id, timestamp)
-  SELECT ?, ?, ?, ?, ?, sort_order, pid, ?
+    (id, name, server_group, region, "interface", report_interval, sort_order, history_partition_id, timestamp)
+  SELECT ?, ?, ?, ?, ?, ?, sort_order, pid, ?
   FROM next
   WHERE pid IS NOT NULL
 `;
 
 export async function insertServerWithPartition(db, { id, name, group = 'Default', region = '', iface = '' }) {
-  const result = await db.prepare(SERVER_INSERT_SQL)
-    .bind(0, id, name, group, region, iface, Date.now())
+  const insert = () => db.prepare(SERVER_INSERT_SQL)
+    .bind(0, id, name, group, region, iface, DEFAULT_REPORT_INTERVAL, Date.now())
     .run();
+  let result;
+  try {
+    result = await insert();
+  } catch (error) {
+    // 自动发现可能早于后台升级，在旧表缺列时补齐后只重试一次。
+    if (!/no column named|has no column|no such column/i.test(error?.message ?? error)) throw error;
+    await addServerColumns(db);
+    result = await insert();
+  }
   // 900 个分区全被占用时 SELECT 不返回行，changes 为 0；与旧的抛错行为保持一致。
   // 只在明确的 0 行写入时抛错：缺少 meta 的返回值（测试替身、包装层）不能当成失败。
   if (result?.meta?.changes === 0) {

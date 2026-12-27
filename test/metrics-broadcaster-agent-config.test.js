@@ -345,10 +345,26 @@ test('WSS agent standard WebSocket adapter preserves attachment state', async ()
   assert.equal(broadcaster.standardAgentWebSocketCount, 0);
 });
 
+test('历史落库和空闲 WSS 默认 30 秒，保留全部合法的上报间隔', () => {
+  const broadcaster = makeBroadcaster();
+  assert.equal(broadcaster._getReportIntervalMs(), 30_000);
+  assert.equal(broadcaster._getAgentNextWssReportAfterMs(2000, undefined, false), 30_000);
+  assert.equal(broadcaster._getAgentNextWssReportAfterMs(2000, 5000, false), 30_000);
+  for (const report_interval of [30, 60, 120, 180]) {
+    assert.equal(broadcaster._normalizeAgentReportIntervalMs(report_interval), report_interval * 1000);
+    assert.equal(broadcaster._getReportIntervalMs({ report_interval }), report_interval * 1000);
+    assert.equal(broadcaster._getAgentNextWssReportAfterMs(2000, report_interval * 1000, false), report_interval * 1000);
+  }
+  for (const report_interval of [0, 15, 29, 31, 90, 181]) {
+    assert.equal(broadcaster._normalizeAgentReportIntervalMs(report_interval), null);
+    assert.equal(broadcaster._getReportIntervalMs({ report_interval }), 30_000);
+  }
+});
+
 test('WSS agent ack suggests configured realtime or idle report interval', () => {
   const broadcaster = makeBroadcaster();
   assert.equal(broadcaster._getAgentNextWssReportAfterMs(4000, 60000, true), 4000);
-  assert.equal(broadcaster._getAgentNextWssReportAfterMs(4000, 30000, false), 60000);
+  assert.equal(broadcaster._getAgentNextWssReportAfterMs(4000, 30000, false), 30000);
   assert.equal(broadcaster._getAgentNextWssReportAfterMs(10_000, 120000, false), 120000);
   assert.equal(broadcaster._getAgentNextWssReportAfterMs(1000, 60000, true), 1000);
   assert.equal(broadcaster._getAgentNextWssReportAfterMs(3000, 60000, true), 3000);
@@ -358,7 +374,7 @@ test('WSS agent ack suggests configured realtime or idle report interval', () =>
       resourceAlertActive: true,
       realtimeActive: true
     }),
-    60000
+    30000
   );
   assert.equal(
     broadcaster._getAgentNextWssReportAfterMs(10_000, 120000, {

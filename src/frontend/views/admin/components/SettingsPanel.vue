@@ -1051,19 +1051,24 @@ const cspErrors = reactive({
   csp_api: ''
 })
 
-const offlineNotifyOptions = computed(() => [
-  { value: '0', label: `${props.trans.disabled}` },
-  ...[5, 6, 7, 8, 9, 10, 15, 20, 30].map(minutes => {
-    const label = props.trans.notifyOfflineMinutes
-      ? props.trans.notifyOfflineMinutes.replace('{minutes}', minutes)
-      : `${minutes} min`
-
-    return {
+const offlineNotifyOptions = computed(() => {
+  const options = [1, 2, 3, 5, 6, 7, 8, 9, 10, 15, 20, 30]
+  const value = props.settings?.tg_notify
+  const current = typeof value === 'string' ? Number(value) : value
+  if (Number.isInteger(current) && current >= 1 && current <= 30 && !options.includes(current)) {
+    options.push(current)
+    options.sort((a, b) => a - b)
+  }
+  return [
+    { value: '0', label: props.trans.disabled },
+    ...options.map(minutes => ({
       value: String(minutes),
-      label: `${label}`
-    }
-  })
-])
+      label: props.trans.notifyOfflineMinutes
+        ? props.trans.notifyOfflineMinutes.replace('{minutes}', minutes)
+        : `${minutes} min`
+    }))
+  ]
+})
 
 const expireReminderOptions = computed(() => [
   { value: '0', label: `${props.trans.disabled}` },

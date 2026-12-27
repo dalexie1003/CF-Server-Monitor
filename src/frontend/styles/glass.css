@@ -18,11 +18,11 @@
   --glass-border: rgba(194, 216, 248, 0.17);
   --glass-border-hover: rgba(205, 225, 255, 0.38);
   --glass-shadow: 0 10px 36px rgba(1, 6, 18, 0.20), inset 0 1px rgba(255, 255, 255, 0.035);
-  --accent-primary: #38bdf8;
-  --accent-primary-rgb: 56, 189, 248;
+  --accent-primary: #f4f4f5;
+  --accent-primary-rgb: 244, 244, 245;
   --accent-primary-soft: rgba(var(--accent-primary-rgb), 0.14);
   --accent-primary-glow: rgba(var(--accent-primary-rgb), 0.32);
-  --on-accent: #071527;
+  --on-accent: #111827;
   --semantic-green: #10b981;
   --semantic-yellow: #f59e0b;
   --semantic-red: #ef4444;
@@ -45,11 +45,11 @@ body.light {
   --glass-border: rgba(53, 79, 119, 0.16);
   --glass-border-hover: rgba(53, 79, 119, 0.34);
   --glass-shadow: 0 8px 30px rgba(38, 65, 116, 0.09), inset 0 1px rgba(255, 255, 255, 0.72);
-  --accent-primary: #2563eb;
-  --accent-primary-rgb: 37, 99, 235;
+  --accent-primary: #18181b;
+  --accent-primary-rgb: 24, 24, 27;
   --accent-primary-soft: rgba(var(--accent-primary-rgb), 0.14);
   --accent-primary-glow: rgba(var(--accent-primary-rgb), 0.32);
-  --on-accent: #fff;
+  --on-accent: #ffffff;
   --semantic-green: #047857;
   --semantic-yellow: #b45309;
   --semantic-red: #b91c1c;
@@ -99,6 +99,14 @@ body.theme-config-open { overflow: hidden; }
 .terminal-table, .chart-current-value, .finance-summary-value, .quota-help-value {
   font-variant-numeric: tabular-nums;
 }
+.load-values {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.load-values > span + span { margin-inline-start: 8px; }
 :focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 option { background: var(--bg-card-solid); color: var(--text-primary); }
 ::placeholder { opacity: 0.8; }
@@ -196,7 +204,7 @@ button, input, select, textarea { font-family: inherit; }
 }
 .btn-primary:hover, .login-btn:not(.passkey-login-btn):hover {
   box-shadow: 0 3px 16px var(--accent-primary-glow);
-  background: color-mix(in srgb, var(--accent-primary) 90%, var(--text-primary));
+  background: color-mix(in srgb, var(--accent-primary) 94%, var(--on-accent));
 }
 .btn-red, .login-error, .status-badge.offline, .config-badge.is-disabled { --tint: var(--semantic-red); }
 .btn-green, .status-badge.online, .config-badge.is-enabled { --tint: var(--semantic-green); }

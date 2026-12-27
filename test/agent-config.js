@@ -4,9 +4,11 @@ import {
   AGENT_CONFIG_CONNECTION_MODE_SCHEMA_VERSION,
   AGENT_CONFIG_LEGACY_SCHEMA_VERSION,
   AGENT_CONFIG_SCHEMA_VERSION,
+  DEFAULT_REPORT_INTERVAL,
   buildAgentConfig,
   describeAgentConfig,
   isValidTrafficCorrection,
+  normalizeReportInterval,
   serializeAgentConfig,
   serializeCorrection,
   validateAgentConfigInput,
@@ -85,9 +87,28 @@ for (const value of ['', 'abc', '中文', 'a'.repeat(1000)]) {
 assert.equal(validateAgentConfigInput(server).valid, true);
 assert.equal(validateAgentConfigInput({ ...server, collect_interval: '1' }).valid, false);
 assert.equal(validateAgentConfigInput({ ...server, reset_day: 32 }).valid, false);
+assert.equal(DEFAULT_REPORT_INTERVAL, 30);
+for (const seconds of [30, 60, 120, 180]) {
+  assert.equal(normalizeReportInterval(seconds), seconds);
+  assert.equal(normalizeReportInterval(String(seconds)), seconds);
+}
+for (const invalid of [90, '90', null, undefined, 60.1, -1, '', [60], true, 'bad']) {
+  assert.equal(normalizeReportInterval(invalid), 30);
+}
+for (const report_interval of [30, 60, 120, 180]) {
+  assert.equal(validateAgentConfigInput({ ...server, report_interval }).valid, true);
+  assert.equal(buildAgentConfig({ report_interval }).report_interval, report_interval);
+}
+for (const report_interval of [null, 0, 15, 29, 31, 90, 181, 'invalid']) {
+  assert.equal(validateAgentConfigInput({ ...server, report_interval }).valid, false);
+  assert.equal(buildAgentConfig({ report_interval }).report_interval, 30);
+}
+for (const version of [3, 4, 5, 6, 7]) {
+  assert.match(serializeAgentConfig(buildAgentConfig({}, null, version)), /&report_interval=30&/);
+}
 assert.deepEqual(buildAgentConfig({}), {
   collect_interval: 0,
-  report_interval: 60,
+  report_interval: 30,
   reset_day: 1,
   custom_ct: '',
   custom_cu: '',

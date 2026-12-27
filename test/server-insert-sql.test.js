@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { Miniflare } from 'miniflare';
+import { initDatabase } from '../src/database/schema.js';
+import { addServerColumns } from '../src/database/updateDatabase.js';
+import { AUTO_DISCOVERY_MODE_CREATED, discoverServer } from '../src/utils/autoDiscovery.js';
 
 import {
   HISTORY_MAX_PARTITION_ID,
@@ -11,7 +14,7 @@ import {
 const miniflare = new Miniflare({
   modules: true,
   script: 'export default { fetch() { return new Response("OK"); } }',
-  d1Databases: { DB: 'server-insert-sql-test' }
+  d1Databases: { DB: 'server-insert-sql-test', FRESH: 'fresh-schema', UPGRADE: 'upgrade-schema', LEGACY: 'legacy-schema' }
 });
 const db = await miniflare.getD1Database('DB');
 
@@ -22,6 +25,7 @@ await db.prepare(`
     server_group TEXT,
     region TEXT,
     "interface" TEXT,
+    report_interval INTEGER DEFAULT 60,
     sort_order INTEGER,
     history_partition_id INTEGER,
     timestamp INTEGER
@@ -36,6 +40,34 @@ async function resetServers() {
   await db.prepare('DELETE FROM servers').run();
 }
 
+test('新建表和旧表补列都将 report_interval 默认设为 30 秒', async () => {
+  const fresh = await miniflare.getD1Database('FRESH');
+  await initDatabase(fresh);
+  await fresh.prepare("INSERT INTO servers (id) VALUES ('new')").run();
+  const upgrade = await miniflare.getD1Database('UPGRADE');
+  await upgrade.prepare('CREATE TABLE servers (id TEXT PRIMARY KEY, billing_cycle TEXT)').run();
+  await upgrade.prepare("INSERT INTO servers (id) VALUES ('old')").run();
+  assert.equal((await addServerColumns(upgrade)).success, true);
+  for (const database of [fresh, upgrade]) {
+    const row = await database.prepare('SELECT report_interval FROM servers').first();
+    assert.equal(row.report_interval, 30);
+  }
+});
+
+test('旧 D1 表尚无 report_interval 时自动发现会补列并写入一个 30 秒节点', async () => {
+  const legacy = await miniflare.getD1Database('LEGACY');
+  await legacy.prepare(`
+    CREATE TABLE servers (
+      id TEXT PRIMARY KEY, name TEXT, server_group TEXT, region TEXT, "interface" TEXT,
+      sort_order INTEGER, history_partition_id INTEGER, timestamp INTEGER, billing_cycle TEXT
+    )
+  `).run();
+  const result = await discoverServer({ DB: legacy }, { name: 'legacy' });
+  assert.equal(result.mode, AUTO_DISCOVERY_MODE_CREATED);
+  const { results } = await legacy.prepare('SELECT id, name, report_interval, history_partition_id FROM servers').all();
+  assert.deepEqual(results, [{ id: result.id, name: 'legacy', report_interval: 30, history_partition_id: 1 }]);
+});
+
 test('SERVER_INSERT_SQL 空表取 1 号分区并返回 changes=1', async () => {
   await resetServers();
 
@@ -46,6 +78,7 @@ test('SERVER_INSERT_SQL 空表取 1 号分区并返回 changes=1', async () => {
   assert.equal(row.history_partition_id, 1);
   assert.equal(row.sort_order, 0);
   assert.equal(row.server_group, 'Default');
+  assert.equal(row.report_interval, 30, '显式传入的 30 秒应覆盖旧表的 DEFAULT 60');
 });
 
 test('SERVER_INSERT_SQL 删除后复用空洞', async () => {

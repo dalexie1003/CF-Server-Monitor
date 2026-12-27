@@ -1,5 +1,8 @@
 import { md5Hash } from './common.js';
 import { isWssReportConfigured, sanitizeUserAgent } from './settings.js';
+import { ALLOWED_REPORT_INTERVALS, DEFAULT_REPORT_INTERVAL, normalizeReportInterval } from '../shared/reportInterval.js';
+
+export { DEFAULT_REPORT_INTERVAL, normalizeReportInterval };
 
 export const AGENT_CONFIG_SCHEMA_VERSION = 7;
 export const AGENT_CONFIG_LEGACY_SCHEMA_VERSION = 3;
@@ -19,7 +22,6 @@ export const PING_MODE_ICMP = 'icmp';
 export const DEFAULT_WSS_REPORT_INTERVAL = 2;
 
 const ALLOWED_COLLECT_INTERVALS = new Set([0, 1, 2, 5, 10]);
-const ALLOWED_REPORT_INTERVALS = new Set([30, 60, 120, 180]);
 const ALLOWED_WSS_REPORT_INTERVALS = new Set([1, 2, 3, 4, 5]);
 const ALLOWED_CONNECTION_MODES = new Set([CONNECTION_MODE_AUTO, CONNECTION_MODE_HTTP]);
 const ALLOWED_PING_MODES = new Set([PING_MODE_TCP, PING_MODE_ICMP]);
@@ -268,9 +270,9 @@ export function normalizeTrafficCorrection(value) {
 export function buildAgentConfig(server, settings = null, schemaVersion = AGENT_CONFIG_SCHEMA_VERSION) {
   const version = normalizeSchemaVersion(schemaVersion);
   const collectInterval = storedInteger(server?.collect_interval, ALLOWED_COLLECT_INTERVALS, 0);
-  let reportInterval = storedInteger(server?.report_interval, ALLOWED_REPORT_INTERVALS, 60);
+  let reportInterval = normalizeReportInterval(server?.report_interval);
   const wssReportInterval = normalizeWssReportInterval(server?.wss_report_interval);
-  if (collectInterval > 0 && reportInterval < collectInterval) reportInterval = 60;
+  if (collectInterval > 0 && reportInterval < collectInterval) reportInterval = DEFAULT_REPORT_INTERVAL;
 
   const resetNumber = typeof server?.reset_day === 'number'
     ? server.reset_day

@@ -3,7 +3,7 @@ import { formatBytes, getFlagRegionCode, isServerOnline } from '../utils/api'
 import { getPublicAssetUrl } from '../utils/config'
 import { currentLang, useTranslation } from '../utils/i18n'
 import { getThreeNetPanelCount } from '../utils/themeOptions'
-import { LATENCY_WINDOW } from '../utils/constants'
+import { LATENCY_WINDOW, PING } from '../utils/constants'
 import { detectCurrencySymbol, formatBillingPrice } from '../utils/server.js'
 import { formatDateTime, normalizeTimestamp } from '../utils/time.js'
 import {
@@ -24,6 +24,14 @@ export const DEFAULT_SERVER_CARD_CONFIG = {
 }
 
 const DAY_MS = 86_400_000
+
+export function parseLoadAvg(raw) {
+  const parts = String(raw ?? '').trim().split(/[\s,]+/)
+  return [0, 1, 2].map(index => {
+    const value = Number.parseFloat(parts[index])
+    return Number.isFinite(value) ? value : 0
+  })
+}
 
 export function normalizeGlassDashboardView(value, fallback = 'card') {
   if (typeof value !== 'string') return fallback
@@ -59,13 +67,19 @@ export function resolveDashboardThemeOptions(rawOptions, displayMode) {
 
 // 普通字段的空值保留已有数据，探针的 false / null / 0 都有独立含义。
 export function mergeServerIncremental(existing, incoming, timingFields = {}) {
-  const merged = { ...existing }
+  return applyServerIncremental({ ...existing }, incoming, timingFields)
+}
+
+// 首页需直接修改响应式对象，否则 Object.assign 写回时无法清除上一轮遗留的探针字段。
+export function applyServerIncremental(merged, incoming, timingFields = {}) {
   for (const source of [incoming, timingFields]) {
     for (const [key, value] of Object.entries(source ?? {})) {
       if (value === undefined || key === '__proto__') continue
       if ((key === 'ping' || key === 'loss') && !Array.isArray(value)) continue
       if (value === null && !key.startsWith('ping_') && !key.startsWith('loss_') &&
           merged[key] !== undefined && merged[key] !== null) continue
+      const peer = probePeers.get(key)
+      if (peer && source[peer] === undefined) delete merged[peer]
       merged[key] = value
     }
   }
@@ -151,6 +165,10 @@ const THREE_NET_DEFS = [
   { key: 'node_4', pingField: 'ping_node_4', lossField: 'loss_node_4', nameKey: 'node_4_name', labelKey: null, fallbackLabel: 'Node 4' }
 ]
 
+const probePeers = new Map(THREE_NET_DEFS.flatMap(({ pingField, lossField }) => [
+  [pingField, lossField], [lossField, pingField]
+]))
+
 const normalizeLatencyTimestamp = (value, fallback = 0) => {
   const timestamp = Number(value)
   if (!Number.isFinite(timestamp) || timestamp <= 0) return fallback
@@ -216,7 +234,6 @@ export const getUsageColor = (percent) => {
 const neutralProbeColor = 'rgba(255, 255, 255, 0.08)'
 const isMissingProbeMetric = value => value === null || value === undefined || value === ''
 const isPingDisabled = value => value === false || value === 'false'
-const hasPositiveLoss = loss => normalizeProbeMetricValue(loss) > 0
 
 export function isPingValid(ping, loss = null) {
   if (isPingDisabled(ping) || isPingDisabled(loss)) return false
@@ -224,28 +241,39 @@ export function isPingValid(ping, loss = null) {
   return Number.isFinite(val) && val >= 0
 }
 
-export function getProbeStatus(ping, loss = null) {
+export function getProbeStatus(ping, loss) {
   if (isPingDisabled(ping) || isPingDisabled(loss)) return 'disabled'
   if (isPingValid(ping)) return 'value'
-  if (ping === null && !isMissingProbeMetric(loss)) return 'timeout'
-  if (hasPositiveLoss(loss)) return 'timeout'
+  // 首页用 null/null 占位空桶。只上报 ping: null 则是一次明确的超时。
+  if (ping === null && loss !== null) return 'timeout'
+  if (normalizeProbeMetricValue(loss) >= 100) return 'timeout'
   return 'no-sample'
 }
 
-export function getPingColor(ping, loss = null) {
+export function getPingTone(ping, loss) {
   const status = getProbeStatus(ping, loss)
-  if (status === 'no-sample' || status === 'disabled') return neutralProbeColor
-  if (status === 'timeout') return 'var(--accent-red)'
-  if (Number(ping) < 80) return 'var(--accent-green)'
-  if (Number(ping) < 180) return 'var(--accent-yellow)'
-  return 'var(--accent-red)'
+  if (status === 'disabled') return 'muted'
+  const lossPercent = normalizeProbeMetricValue(loss)
+  if (status === 'timeout' || lossPercent >= PING.HIGH_LOSS_PERCENT) return 'bad'
+  if (lossPercent > 0) return 'warn'
+  if (status === 'no-sample') return 'muted'
+  return ping >= PING.STABLE_WARNING_THRESHOLD ? 'warn' : 'good'
 }
 
-export function getLossColor(loss) {
+export function getPingColor(ping, loss, neutral = neutralProbeColor) {
+  switch (getPingTone(ping, loss)) {
+    case 'good': return 'var(--accent-green)'
+    case 'warn': return 'var(--accent-yellow)'
+    case 'bad': return 'var(--accent-red)'
+    default: return neutral
+  }
+}
+
+export function getLossColor(loss, neutral = neutralProbeColor) {
   const value = normalizeProbeMetricValue(loss)
-  if (value === null || value === false) return neutralProbeColor
+  if (value === null || value === false) return neutral
   if (value <= 0) return 'var(--accent-green)'
-  if (value < 5) return 'var(--accent-yellow)'
+  if (value < PING.HIGH_LOSS_PERCENT) return 'var(--accent-yellow)'
   return 'var(--accent-red)'
 }
 
@@ -383,12 +411,7 @@ export function useServerCardData(props) {
     return expireDate ? `${trans.value.expirationDate || 'Expiration Date'}: ${expireDate}` : ''
   })
 
-  const loadAvg = computed(() => {
-    const raw = String(props.server.load_avg || '').trim()
-    if (!raw) return [0, 0, 0]
-    const parts = raw.split(/[\s,]+/)
-    return [parseFloat(parts[0]) || 0, parseFloat(parts[1]) || 0, parseFloat(parts[2]) || 0]
-  })
+  const loadAvg = computed(() => parseLoadAvg(props.server.load_avg))
 
   const formatUptime = (bootTime, nowTs = Date.now()) => {
     if (!bootTime) return 'N/A'
@@ -506,7 +529,7 @@ export function useServerCardData(props) {
   const roundedPercent = (value) => Math.round(clampPercent(value))
 
   const noSampleText = computed(() => trans.value.noSamples || (isZh.value ? '无样本' : 'No samples'))
-  const formatPingValue = (value, loss = null) => {
+  const formatPingValue = (value, loss) => {
     const status = getProbeStatus(value, loss)
     if (status === 'value') return `${Math.round(Number(value))}ms`
     if (status === 'no-sample' || status === 'disabled') return noSampleText.value
@@ -563,13 +586,16 @@ export function useServerCardData(props) {
   })
 
   const readProbe = (rawPing, rawLoss) => {
-    const loss = normalizeProbeMetricValue(rawLoss)
+    const loss = rawLoss === undefined ? undefined : normalizeProbeMetricValue(rawLoss)
     // 不把缺失的 ping 字段转换成明确上报的 null。两者在丢包率为 0 时含义不同。
     const ping = rawPing === null ? null : normalizeProbeMetricValue(rawPing) ?? undefined
     return { ping, loss }
   }
-  const hasReading = ({ ping, loss }) => ping !== false && loss !== false &&
-    ((Number.isFinite(ping) && ping >= 0) || (Number.isFinite(loss) && loss >= 0))
+  const hasReading = ({ ping, loss }) => {
+    if (ping === false || loss === false) return false
+    if (ping === null && loss === undefined) return true
+    return (Number.isFinite(ping) && ping >= 0) || (Number.isFinite(loss) && loss >= 0)
+  }
 
   const latestReading = def => {
     const realtime = readProbe(props.server[def.pingField], props.server[def.lossField])
@@ -599,7 +625,7 @@ export function useServerCardData(props) {
   const buildThreeNetRow = ({ def, latest }) => {
     const label = probeLabel(def)
     const latestPing = latest ? latest.ping : null
-    const latestLoss = latest?.loss ?? null
+    const latestLoss = latest ? latest.loss : null
     const points = buckets.value.map(bucket => {
       const { ping, loss } = readProbe(bucket.ping?.[def.key], bucket.loss?.[def.key])
       const hasPing = isPingValid(ping, loss)
@@ -640,7 +666,7 @@ export function useServerCardData(props) {
   const latencySummary = computed(() => {
     if (props.sysConfig?.show_three_net_details === true && threeNetPanelCount.value > 0) {
       for (const { def, latest } of probes.value.measured) {
-        if (getProbeStatus(latest.ping, latest.loss) === 'no-sample') continue
+        if (getPingTone(latest.ping, latest.loss) === 'muted') continue
         return {
           text: formatPingValue(latest.ping, latest.loss),
           color: getPingColor(latest.ping, latest.loss),
@@ -651,12 +677,12 @@ export function useServerCardData(props) {
     const { tcp, udp, text } = connectionsSummary.value
     return {
       text: tcp === null && udp === null ? '—' : `TCP/UDP ${tcp ?? '–'}/${udp ?? '–'}`,
-      color: 'var(--text-secondary)', title: text
+      color: 'var(--text-muted)', title: text
     }
   })
 
-  const pingList = computed(() => probes.value.measured.map(({ def }) => ({
-    label: probeLabel(def), value: props.server[def.pingField], loss: props.server[def.lossField]
+  const pingList = computed(() => probes.value.measured.map(({ def, latest }) => ({
+    label: probeLabel(def), value: latest.ping, loss: latest.loss
   })))
 
   const hasPingData = computed(() => pingList.value.length > 0)
