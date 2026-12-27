@@ -4,13 +4,9 @@
       :title="sysConfig.site_title || DEFAULT_SITE_TITLE"
       :theme-options="dashboardThemeOptions"
       mode="dashboard"
-      :search-query="searchQuery"
-      :sort-by="sortBy"
       :current-view="currentView"
       :currency="financeCurrency"
       :show-price="Boolean(sysConfig.show_price)"
-      @update:search-query="searchQuery = $event"
-      @update:sort-by="sortBy = $event"
       @update:current-view="switchView"
       @update:currency="handleCurrencyChange"
     />
@@ -78,6 +74,19 @@
               <span class="filter-name" :title="item.label">{{ item.label }}</span>
               <span class="count">{{ item.count }}</span>
             </button>
+          </div>
+          <div class="filter-controls">
+            <label class="filter-search surface">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" /></svg>
+              <input ref="searchInput" v-model="searchQuery" type="search" :aria-label="trans.searchPlaceholder"
+                :placeholder="trans.searchPlaceholder" aria-keyshortcuts="/" @keydown.esc.prevent.stop="clearSearch">
+              <kbd v-if="!searchQuery">/</kbd>
+            </label>
+            <label class="filter-sort surface">
+              <select v-model="sortBy" :aria-label="sortLabel" :title="sortLabel">
+                <option v-for="(label, key) in sortKeys" :key="key" :value="key">{{ trans[label] }}</option>
+              </select>
+            </label>
           </div>
         </div>
 
@@ -297,8 +306,27 @@ const offlineCountText = computed(() => {
   return label.includes('{count}') ? label.replace('{count}', stats.value.offline) : `${label} ${stats.value.offline}`
 })
 
+const searchInput = ref(null)
 const searchQuery = ref('')
+function clearSearch() {
+  searchQuery.value = ''
+  searchInput.value?.blur()
+}
+function focusSearch(event) {
+  if (!searchInput.value || event.key !== '/' || event.defaultPrevented || event.isComposing ||
+    event.ctrlKey || event.metaKey || event.altKey) return
+  if (document.body.classList.contains('theme-config-open') || event.target?.isContentEditable ||
+    event.target?.closest?.('input, textarea, select, [role="textbox"]')) return
+  event.preventDefault()
+  searchInput.value.focus()
+}
+
+const sortKeys = {
+  default: 'sortDefault', name: 'sortName', cpu: 'sortCpu',
+  ram: 'sortRam', speed: 'sortSpeed', expire: 'sortExpire'
+}
 const sortBy = ref('default')
+const sortLabel = computed(() => trans.value[sortKeys[sortBy.value]])
 const filterDimension = ref('region')
 const currentFilter = ref('all')
 const dimensions = computed(() => [
@@ -551,6 +579,7 @@ async function handleVisibility() {
 
 onMounted(async () => {
   mounted = true
+  window.addEventListener('keydown', focusSearch)
   window.addEventListener('resize', updateWidth)
   window.addEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
   window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
@@ -573,6 +602,7 @@ onUnmounted(() => {
   window.removeEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
   window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)
   window.removeEventListener('resize', updateWidth)
+  window.removeEventListener('keydown', focusSearch)
   clearInterval(tickTimer)
   stopLiveSockets()
 })
@@ -633,18 +663,56 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--primary); 
 .overview-foot time { font-size: 12px; }
 .finance-trigger { transition: border-color .2s; }
 .finance-trigger:hover .overview-number { color: var(--primary); }
-.filter-tools, .filter-switch, .filter-items, .filter-tools button { display: flex; align-items: center; gap: 8px; }
-.filter-tools { margin-bottom: 22px; flex-wrap: wrap; gap: 12px 18px; }
-.filter-switch { border-radius: 99px; gap: 0; padding: 3px; }
+.filter-tools, .filter-switch, .filter-items, .filter-tools button,
+.filter-controls, .filter-search, .filter-sort { display: flex; align-items: center; gap: 8px; }
+.filter-tools { align-items: flex-start; margin-bottom: 22px; flex-wrap: wrap; gap: 12px 18px; }
+.filter-switch { border-radius: 99px; gap: 0; padding: 2px; }
 .filter-tools button { border-radius: 99px; font-size: 13px; padding: 7px 13px; max-width: 100%; color: var(--secondary); line-height: 20px; }
 .filter-switch button { border: 0; background: transparent; padding: 5px 12px; }
 .filter-switch button[aria-pressed="true"] { background: var(--soft); color: var(--primary); }
-.filter-items { flex-wrap: wrap; max-width: 100%; }
+.filter-items { flex: 1 1 300px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .filter-items button[aria-pressed="true"] { color: var(--primary); background: color-mix(in srgb, var(--primary) 13%, var(--surface)); border-color: var(--primary); }
 .filter-tools button:hover { color: var(--primary); }
 .filter-name { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .filter-items img { width: 19px; height: 14px; border-radius: 3px; object-fit: cover; }
 .count { padding: 1px 6px; border-radius: 99px; background: var(--subtle); font-size: 11px; font-weight: 600; line-height: 16px; }
+.filter-controls { margin-inline-start: auto; max-width: 100%; }
+.filter-search, .filter-sort {
+  height: 36px;
+  min-width: 0;
+  border-radius: 99px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.filter-search:hover, .filter-sort:hover { border-color: var(--glass-border-hover, var(--primary)); }
+.filter-search:focus-within, .filter-sort:focus-within {
+  border-color: var(--primary);
+  outline: 2px solid var(--soft);
+}
+.filter-search { width: clamp(180px, 18vw, 240px); padding: 0 12px; }
+.filter-search svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.filter-search kbd { padding: 0 5px; border-radius: 5px; border: 1px solid var(--line); }
+.filter-search input, .filter-sort select {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+.filter-search input::placeholder { color: var(--secondary); opacity: 1; }
+.filter-sort { flex: none; padding-inline: 12px 8px; }
+.filter-sort select { text-overflow: ellipsis; }
 .node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 18px; }
 .node-grid.compact { gap: 12px; }
 .dashboard-modal { width: min(560px, calc(100% - 28px)); max-height: 88vh; padding: 0; margin: auto; color: inherit; background: var(--solid); }
@@ -682,8 +750,11 @@ body.light .finance-tools option { background: var(--bg-card-solid, #fff); }
   .overview-number { font-size: clamp(15px, 4.6vw, 19px); }
   .overview-foot time { font-size: 11px; }
   .filter-tools { gap: 10px; }
-  .filter-items { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 3px 0; }
+  .filter-items { flex-basis: auto; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 3px 0; }
   .filter-items button { flex: none; font-size: 12px; padding: 5px 10px; }
+  .filter-controls { width: 100%; }
+  .filter-search { flex: 1 1 auto; }
+  .filter-sort { max-width: 44%; }
   .dialog-content { gap: 14px; padding: 16px; }
   .finance-figures { grid-template-columns: 1fr; }
   .finance-figures div { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; }

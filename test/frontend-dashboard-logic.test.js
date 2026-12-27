@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { createRenderer, createSSRApp, h, reactive, ssrContextKey } from 'vue'
+import { compile, createRenderer, createSSRApp, h, reactive, ssrContextKey } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { routeLocationKey, routerKey } from 'vue-router'
 
@@ -487,6 +487,105 @@ async function renderComponent(path, props, state, context = {}) {
   app.component('RouterLink', { render() { return h('a', this.$slots.default()) } })
   return renderToString(app, context)
 }
+
+test('首页导航保留三种视图和可选货币切换，不再包含搜索或排序', async t => {
+  frontendFixture(t, {}, () => Response.json({}))
+  const props = { mode: 'dashboard', currentView: 'compact', showPrice: true, currency: 'USD' }
+  const html = await renderComponent('components/GlassNavbar', props)
+  const tools = html.match(/class="navbar-tools"([^]*?)class="navbar-actions"/)?.[1]
+  assert.ok(tools)
+  assert.deepEqual([...tools.matchAll(/aria-pressed="(\w+)"[^>]*aria-label="([^"]+)"/g)].map(m => m.slice(1)),
+    [['false', 'Cards'], ['true', 'Compact'], ['false', 'Table']])
+  assert.match(tools, /class="navbar-currency"[^>]*>USD<\/button>/)
+  assert.doesNotMatch(html, /type="search"|<select\b/)
+  assert.doesNotMatch(await renderComponent('components/GlassNavbar', { ...props, showPrice: false }), /navbar-currency/)
+})
+
+test('首页筛选栏在网格和表格上方提供搜索、六种排序和键盘操作', async t => {
+  const { mount } = frontendFixture(t, {}, url => Response.json({
+    servers: url.startsWith(bases[0]) ? nodes : [], sysConfig: { show_price: false }
+  }))
+  const page = await mount('views/Dashboard')
+  const renderPage = () => renderComponent('views/Dashboard', {}, page)
+  const html = await renderPage()
+  const toolbar = html.match(/class="filter-tools"[^]*?<\/div>\s*<\/div>/)?.[0]
+  assert.ok(toolbar && html.indexOf('class="node-grid"') > html.indexOf(toolbar))
+  assert.match(toolbar, /class="filter-switch surface"[^]*?class="filter-items"[^]*?class="filter-controls"/)
+  const controls = toolbar.split('class="filter-controls"')[1]
+  assert.match(controls, /class="filter-search surface"[^]*?<input[^>]*type="search"[^>]*aria-keyshortcuts="\/"/)
+  assert.match(controls, /<kbd[^>]*>\/<\/kbd>/)
+  assert.match(controls, /class="filter-sort surface"[^]*?<select[^>]*aria-label="Default order" title="Default order"/)
+  assert.deepEqual([...controls.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map(m => m.slice(1)), [
+    ['default', 'Default order'], ['name', 'Name'], ['cpu', 'CPU usage'],
+    ['ram', 'Memory usage'], ['speed', 'Network speed'], ['expire', 'Expiry date']
+  ])
+
+  // SSR 不保留事件，用同一份模板的客户端绑定驱动已挂载的页面。
+  const source = readFileSync(new URL('../src/frontend/views/Dashboard.vue', import.meta.url), 'utf8')
+  const renderControls = compile(source.match(/<div class="filter-controls">[^]*?<\/div>/)[0])
+  let group
+  await renderToString(createSSRApp({ render: () => (group = renderControls(page, [])) }))
+  const [search, sort] = group.children
+  const input = search.children.find(child => child.type === 'input').props
+  const select = sort.children.find(child => child.type === 'select').props
+  const keydown = (key, props) => Object.assign(new Event('keydown', { cancelable: true }), { key, ...props })
+  assert.equal(window.dispatchEvent(keydown('/')), true)
+  const focus = t.mock.fn(), blur = t.mock.fn()
+  page[input.ref] = { focus, blur }
+  for (const flag of ['ctrlKey', 'metaKey', 'altKey', 'isComposing']) {
+    assert.equal(window.dispatchEvent(keydown('/', { [flag]: true })), true)
+  }
+  const handled = keydown('/')
+  handled.preventDefault()
+  window.dispatchEvent(handled)
+  const slashOn = target => Object.defineProperty(keydown('/'), 'target', { value: target })
+  const element = name => ({ closest: selector => selector.includes(name) })
+  for (const name of ['input', 'textarea', 'select', '[role="textbox"]']) {
+    assert.equal(window.dispatchEvent(slashOn(element(name))), true, name)
+  }
+  assert.equal(window.dispatchEvent(slashOn({ isContentEditable: true })), true)
+  document.body.classList.contains = name => name === 'theme-config-open'
+  window.dispatchEvent(keydown('/'))
+  document.body.classList.contains = () => false
+  assert.equal(focus.mock.callCount(), 0)
+  assert.equal(window.dispatchEvent(keydown('/')), false)
+  assert.equal(focus.mock.callCount(), 1)
+  const afterButton = slashOn(element('button'))
+  window.dispatchEvent(afterButton)
+  assert.equal(afterButton.defaultPrevented, true)
+  assert.equal(focus.mock.callCount(), 2)
+  const shiftedSlash = keydown('/', { code: 'Digit7', shiftKey: true })
+  window.dispatchEvent(shiftedSlash)
+  assert.equal(shiftedSlash.defaultPrevented, true)
+  assert.equal(focus.mock.callCount(), 3)
+
+  input['onUpdate:modelValue']('edge')
+  assert.deepEqual(page.filteredServers.map(s => s.name), ['Zulu', 'Beta'])
+  select['onUpdate:modelValue']('cpu')
+  page.switchView('table')
+  const table = await renderPage()
+  assert.match(table, /class="filter-controls"[^]*?value="edge"[^]*?<option value="cpu"[^>]* selected[^]*?<table\b/)
+  assert.match(table, /<tbody\b[^]*?>Beta<[^]*?>Zulu</)
+  assert.doesNotMatch(table, /<kbd|>Alpha</)
+  input.onKeydown(keydown('Escape'))
+  assert.equal(blur.mock.callCount(), 1)
+  assert.equal(page.searchQuery, '')
+  assert.deepEqual(page.filteredServers.map(s => s.name), ['Beta', 'Zulu', 'Alpha'])
+})
+
+test('页脚只在自定义备注可见时渲染，主题更新不会恢复署名或版本提示', async t => {
+  const { mount } = frontendFixture(t, { theme_options: { custom_footer_text: '站点备注', hide_extra_footer: false } })
+  const footer = await mount('components/Footer')
+  const renderFooter = () => renderComponent('components/Footer', {}, footer)
+  const html = await renderFooter()
+  assert.match(html, /<footer class="footer status-bar"[^>]*><span class="footer-note"[^>]*>站点备注<\/span><\/footer>/)
+  assert.doesNotMatch(html, /Powered by|CF Server Monitor|footer-credit|footer-version/)
+  for (const detail of [{ custom_footer_text: '', hide_extra_footer: false }, { custom_footer_text: '  ' },
+    { custom_footer_text: '隐藏备注', hide_extra_footer: true }]) {
+    window.dispatchEvent(new CustomEvent('theme-options-changed', { detail }))
+    assert.doesNotMatch(await renderFooter(), /<footer\b|Powered by|CF Server Monitor|隐藏备注/)
+  }
+})
 
 test('首页同帧回放和响应式写回都清除上一轮的探测字段', async t => {
   const { mount } = frontendFixture(t, {}, url => Response.json({

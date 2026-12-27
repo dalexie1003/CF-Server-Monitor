@@ -261,6 +261,7 @@ button, input, select, textarea { font-family: inherit; }
   padding: clamp(18px, 5vw, 34px);
   background: color-mix(in srgb, var(--glass-bg) 57%, var(--glass-bg-strong));
 }
+.login-container:last-child { margin-bottom: auto; }
 .login-btn:disabled { cursor: not-allowed; opacity: 0.55; }
 .login-overlay .footer { width: min(392px, 100%); margin-bottom: auto; }
 .footer { font-size: 12px; padding: 13px 16px; gap: 8px; }
