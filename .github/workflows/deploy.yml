@@ -55,6 +55,18 @@ jobs:
           compatibility_date = "2024-12-01"
           compatibility_flags = ["nodejs_compat"]
 
+          [observability]
+          enabled = true
+
+          [observability.logs]
+          enabled = true
+          head_sampling_rate = 1
+          invocation_logs = false
+
+          [observability.traces]
+          # 避免外发通知 URL 中的凭据进入 Trace Span。
+          enabled = false
+
           # 定时任务配置（UTC）
           # - 每分钟：执行离线节点检测
           # - 每小时：合并执行其他定时任务（每月1号数据清理、每月8号清理旧表、每天12点服务器到期检测）

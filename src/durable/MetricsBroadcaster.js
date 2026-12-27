@@ -44,6 +44,8 @@ import {
 } from '../utils/metrics.js';
 import {
   AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS,
+  AGENT_HISTORY_WRITE_GRACE_MS,
+  AGENT_HISTORY_WRITE_RETRY_AFTER_MS,
   AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS,
   AGENT_SERVER_DETAIL_TTL_MS,
   AGENT_WSS_FRONTEND_BATCH_WINDOW_MS,
@@ -119,6 +121,25 @@ function normalizeConfigSchema(value) {
 function normalizeConfigMd5(value) {
   const raw = String(value ?? '').trim().toLowerCase();
   return raw || 'none';
+}
+
+function readAgentAttachment(ws, fallback) {
+  return (typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null) || fallback;
+}
+
+function agentConfigPushedSince(previous, latest) {
+  return Number(latest.configPushSeq || 0) !== Number(previous.configPushSeq || 0);
+}
+
+function historyWaitBeforeWrite(lastWriteTs, intervalMs, receivedAt) {
+  const nextWriteTs = lastWriteTs + intervalMs;
+  return lastWriteTs > 0 && receivedAt < nextWriteTs - AGENT_HISTORY_WRITE_GRACE_MS
+    ? nextWriteTs - receivedAt
+    : 0;
+}
+
+function historyWaitAfterWrite(writeStartedAt, intervalMs) {
+  return Math.min(intervalMs, Math.max(0, writeStartedAt + intervalMs - Date.now()));
 }
 
 function firstDefined(...values) {
@@ -303,6 +324,7 @@ export class MetricsBroadcaster {
     this.resourceAlertLastSnapshotSave = 0;
     this.resourceAlertCacheActiveUntil = 0;
     this.agentServerDetails = new Map();
+    this.agentServerDetailVersions = new Map();
     this.agentHistoryWrites = new Map();
     this.standardAgentWebSocketCount = 0;
     this.standardAgentWebSockets = new Set();
@@ -686,6 +708,12 @@ export class MetricsBroadcaster {
     return normalizeWssReportInterval(serverDetail?.wss_report_interval) * 1000;
   }
 
+  _invalidateAgentServerDetail(serverId) {
+    this.agentServerDetails.delete(serverId);
+    const version = this.agentServerDetailVersions.get(serverId) || 0;
+    this.agentServerDetailVersions.set(serverId, version + 1);
+  }
+
   async _getAgentServerDetail(serverId, forceRefresh = false) {
     const key = String(serverId || '');
     const now = Date.now();
@@ -695,9 +723,17 @@ export class MetricsBroadcaster {
     }
 
     if (forceRefresh) {
+      this._invalidateAgentServerDetail(key);
       clearServerDetailCache();
     }
+    const version = this.agentServerDetailVersions.get(key);
     const server = await getServerDetail(this.env.DB, key, true);
+    if (this.agentServerDetailVersions.get(key) !== version) {
+      // getServerDetail 可能已将过期查询写入共享缓存，不能让它在 DO 缓存失效后再次生效。
+      clearServerDetailCache();
+      const current = this.agentServerDetails.get(key);
+      return current ? current.data : server;
+    }
     this.agentServerDetails.set(key, { data: server, time: now });
     return server;
   }
@@ -740,7 +776,7 @@ export class MetricsBroadcaster {
     }
 
     if (!serverDetail) {
-      this.agentServerDetails.delete(serverId);
+      this._invalidateAgentServerDetail(serverId);
       this.agentHistoryWrites.delete(serverId);
       this.latestReportUpdates.delete(serverId);
       this._closeWsWithError(ws, 'Server not found', 404, { text: 'server_not_found' });
@@ -756,35 +792,38 @@ export class MetricsBroadcaster {
       }
     }
 
+    // 查询期间配置推送或另一帧写入可能已更新附件，旧上报中的间隔不能覆盖后到的配置。
+    const latestAttachment = readAgentAttachment(ws, attachment);
+    const configPushed = agentConfigPushedSince(attachment, latestAttachment);
     const agentVersion = normalizeAgentVersion(
       data.agent_version ??
       data.metrics?.agent_version ??
-      attachment.agentVersion
+      latestAttachment.agentVersion
     );
-    const agentConfig = this._getAgentConfigState(data, attachment);
-    const reportedReportIntervalMs = this._normalizeAgentReportIntervalMs(firstDefined(
+    const agentConfig = this._getAgentConfigState(data, latestAttachment);
+    const reportedReportIntervalMs = configPushed ? null : this._normalizeAgentReportIntervalMs(firstDefined(
       data.report_interval,
       data.reportInterval
     ));
-    const attachedReportIntervalMs = Number(attachment.reportIntervalMs);
+    const attachedReportIntervalMs = Number(latestAttachment.reportIntervalMs);
     const reportIntervalMs = reportedReportIntervalMs ||
-      (attachment.authenticated && Number.isFinite(attachedReportIntervalMs) && attachedReportIntervalMs > 0
+      (latestAttachment.authenticated && Number.isFinite(attachedReportIntervalMs) && attachedReportIntervalMs > 0
         ? attachedReportIntervalMs
         : this._getReportIntervalMs(serverDetail));
     const reportedWssReportInterval = firstDefined(
       data.wss_report_interval,
       data.wssReportInterval
     );
-    const reportedWssReportIntervalMs = reportedWssReportInterval === undefined
+    const reportedWssReportIntervalMs = configPushed || reportedWssReportInterval === undefined
       ? null
       : normalizeWssReportInterval(reportedWssReportInterval) * 1000;
-    const attachedWssReportIntervalMs = Number(attachment.wssReportIntervalMs);
+    const attachedWssReportIntervalMs = Number(latestAttachment.wssReportIntervalMs);
     const wssReportIntervalMs = reportedWssReportIntervalMs ||
-      (attachment.authenticated && Number.isFinite(attachedWssReportIntervalMs) && attachedWssReportIntervalMs > 0
+      (latestAttachment.authenticated && Number.isFinite(attachedWssReportIntervalMs) && attachedWssReportIntervalMs > 0
         ? attachedWssReportIntervalMs
         : this._getWssReportIntervalMs(serverDetail));
     const nextAttachment = {
-      ...attachment,
+      ...latestAttachment,
       kind: AGENT_REPORT_KIND,
       authenticated: true,
       serverId,
@@ -801,7 +840,7 @@ export class MetricsBroadcaster {
       attachment: nextAttachment,
       serverId,
       historyPartitionId: serverDetail.history_partition_id,
-      regionCode: attachment.region || '',
+      regionCode: latestAttachment.region || '',
       agentVersion,
       reportIntervalMs,
       wssReportIntervalMs,
@@ -904,9 +943,19 @@ export class MetricsBroadcaster {
         continue;
       }
 
-      const nextAttachment = { ...attachment };
+      const nextAttachment = {
+        ...attachment,
+        configPushSeq: (Number(attachment.configPushSeq) || 0) + 1
+      };
+      const reportIntervalMs = this._normalizeAgentReportIntervalMs(descriptor.config?.report_interval);
+      if (reportIntervalMs) {
+        nextAttachment.reportIntervalMs = reportIntervalMs;
+      }
       if (Object.prototype.hasOwnProperty.call(descriptor.config, 'wss_report_interval')) {
-        nextAttachment.wssReportIntervalMs = descriptor.config.wss_report_interval * 1000;
+        const wssReportInterval = Number(descriptor.config.wss_report_interval);
+        if (normalizeWssReportInterval(wssReportInterval) === wssReportInterval) {
+          nextAttachment.wssReportIntervalMs = wssReportInterval * 1000;
+        }
       } else {
         delete nextAttachment.wssReportIntervalMs;
       }
@@ -1035,9 +1084,7 @@ export class MetricsBroadcaster {
       });
     }
 
-    clearServerDetailCache();
-    this.agentServerDetails.delete(serverId);
-
+    // 强制刷新会在发起查询前使旧版本失效。
     const descriptor = await this._loadAgentConfigDescriptor(serverId, true, AGENT_CONFIG_SCHEMA_VERSION);
     if (!descriptor) {
       return new Response(JSON.stringify({ error: 'server not found' }), {
@@ -1077,7 +1124,7 @@ export class MetricsBroadcaster {
         AND ABS(COALESCE(tx_correction, 0) - ?) < 0.000001
     `).bind(serverId, ackRx, ackTx).run();
     clearServerDetailCache();
-    this.agentServerDetails.delete(serverId);
+    this._invalidateAgentServerDetail(serverId);
     return { ok: true };
   }
 
@@ -1179,19 +1226,27 @@ export class MetricsBroadcaster {
     };
   }
 
-  _getAgentNextWssReportAfterMs(wssReportIntervalMs, reportIntervalMs, realtimeState) {
+  _getAgentNextWssReportAfterMs(wssReportIntervalMs, reportIntervalMs, realtimeState, persistResult = null) {
     const normalizedWssReportIntervalMs = Math.max(
       1000,
       Number(wssReportIntervalMs) || DEFAULT_WSS_REPORT_INTERVAL * 1000
     );
     const state = this._normalizeRealtimeState(realtimeState);
+    if (state.frontendActive) return normalizedWssReportIntervalMs;
+
     const normalizedReportIntervalMs = Math.max(
       AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS,
       Number(reportIntervalMs) || AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS
     );
-    return state.frontendActive
-      ? normalizedWssReportIntervalMs
-      : normalizedReportIntervalMs;
+    // 空闲时按整秒建议下次上报，避免 Agent 用非整秒间隔计算出毫秒级定时器周期。
+    if (persistResult?.persisted === false && !persistResult.flushing) {
+      const remainingMs = Number(persistResult.nextD1WriteAfterMs);
+      if (remainingMs > 0) {
+        const roundedMs = Math.ceil(remainingMs / 1000) * 1000;
+        return Math.min(normalizedReportIntervalMs, Math.max(1000, roundedMs));
+      }
+    }
+    return normalizedReportIntervalMs;
   }
 
   async _getAgentHintReportIntervalMs(attachment) {
@@ -1234,10 +1289,14 @@ export class MetricsBroadcaster {
       }
 
       const wssReportIntervalMs = await this._getAgentHintReportIntervalMs(attachment);
+      const latestAttachment = readAgentAttachment(ws, attachment);
+      const hintState = this._getAgentRealtimeState(Date.now());
+      if (!hintState.frontendActive) break;
+      const configPushed = agentConfigPushedSince(attachment, latestAttachment);
       const nextWssReportAfterMs = this._getAgentNextWssReportAfterMs(
-        wssReportIntervalMs,
-        attachment.reportIntervalMs,
-        state
+        configPushed ? latestAttachment.wssReportIntervalMs : wssReportIntervalMs,
+        latestAttachment.reportIntervalMs,
+        hintState
       );
       this._sendWsJson(ws, {
         type: 'ack',
@@ -1253,7 +1312,7 @@ export class MetricsBroadcaster {
 
   async _persistAgentHistoryIfDue(ws, attachment, payload) {
     const serverId = String(payload.serverId || '');
-    const now = Date.now();
+    const now = Number.isFinite(payload.receivedAt) ? payload.receivedAt : Date.now();
     const state = this.agentHistoryWrites.get(serverId) || {};
     const currentAggregate = payload.historyAggregate ||
       collectHistoryMetricAggregates([{ metrics: payload.metrics }]);
@@ -1264,7 +1323,7 @@ export class MetricsBroadcaster {
         currentAggregate
       );
       this.agentHistoryWrites.set(serverId, state);
-      return { persisted: false, nextD1WriteAfterMs: 0 };
+      return { persisted: false, nextD1WriteAfterMs: 0, flushing: true, throttled: false };
     }
 
     state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
@@ -1281,18 +1340,25 @@ export class MetricsBroadcaster {
       Number(state.lastD1WriteTs) || 0,
       Number(attachment.lastD1WriteTs) || 0
     );
-    const nextWriteTs = lastWriteTs + intervalMs;
-
-    if (lastWriteTs > 0 && now < nextWriteTs) {
+    const remainingMs = historyWaitBeforeWrite(lastWriteTs, intervalMs, now);
+    if (remainingMs > 0) {
       state.lastD1WriteTs = lastWriteTs;
       this.agentHistoryWrites.set(serverId, state);
-      return { persisted: false, nextD1WriteAfterMs: nextWriteTs - now };
+      return { persisted: false, nextD1WriteAfterMs: remainingMs, flushing: false, throttled: true };
     }
 
+    // 按帧到达时间计时，避免 D1 写入耗时推迟下一轮。
+    const writeStartedAt = now;
     state.flushing = true;
     const aggregateForWrite = state.pendingHistoryAggregate;
     delete state.pendingHistoryAggregate;
     this.agentHistoryWrites.set(serverId, state);
+    const restoreAggregate = () => {
+      state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
+        aggregateForWrite,
+        state.pendingHistoryAggregate
+      );
+    };
     try {
       // 探针没探到公网 IP 时用握手连接的来源 IP 按地址族补位。
       // 只在真正落库的这一帧执行，避免每帧上报都做判空/正则。
@@ -1300,7 +1366,7 @@ export class MetricsBroadcaster {
         applyHistoryMetricAggregates(payload.metrics, aggregateForWrite),
         attachment.clientIp
       );
-      await saveMetricsHistory(
+      const saved = await saveMetricsHistory(
         this.env.DB,
         serverId,
         payload.historyPartitionId,
@@ -1309,6 +1375,15 @@ export class MetricsBroadcaster {
         payload.timestamp,
         payload.agentVersion
       );
+      if (saved === false) {
+        restoreAggregate();
+        return {
+          persisted: false,
+          nextD1WriteAfterMs: Math.min(intervalMs, AGENT_HISTORY_WRITE_RETRY_AFTER_MS),
+          flushing: false,
+          throttled: false
+        };
+      }
       // 月流量阈值告警：写入成功后台非阻塞执行（waitUntil），不阻塞 WebSocket 消息循环
       if (typeof this.state?.waitUntil === 'function') {
         this.state.waitUntil((async () => {
@@ -1326,22 +1401,18 @@ export class MetricsBroadcaster {
           }
         })());
       }
-      const persistedAt = Date.now();
-      state.lastD1WriteTs = persistedAt;
-      const currentAttachment = ws.deserializeAttachment() || attachment;
+      state.lastD1WriteTs = writeStartedAt;
+      const currentAttachment = readAgentAttachment(ws, attachment);
       ws.serializeAttachment({
         ...currentAttachment,
-        lastD1WriteTs: persistedAt
+        lastD1WriteTs: writeStartedAt
       });
       return {
         persisted: true,
-        nextD1WriteAfterMs: intervalMs
+        nextD1WriteAfterMs: historyWaitAfterWrite(writeStartedAt, intervalMs)
       };
     } catch (e) {
-      state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
-        aggregateForWrite,
-        state.pendingHistoryAggregate
-      );
+      restoreAggregate();
       throw e;
     } finally {
       state.flushing = false;
@@ -1350,6 +1421,7 @@ export class MetricsBroadcaster {
   }
 
   async _handleAgentReportMessage(ws, rawMessage, attachment = {}) {
+    const receivedAt = Date.now();
     // 帧尺寸守卫必须在 decode/JSON.parse 之前：超大帧先复制再解析会白烧 DO 的 CPU 配额。
     const rawSize = typeof rawMessage === 'string'
       ? rawMessage.length
@@ -1371,7 +1443,7 @@ export class MetricsBroadcaster {
     if (msg?.type === 'pong') return;
 
     const scheduleCheckAfter = Number(attachment.wssScheduleCheckAfter);
-    if (Number.isFinite(scheduleCheckAfter) && Date.now() >= scheduleCheckAfter) {
+    if (Number.isFinite(scheduleCheckAfter) && receivedAt >= scheduleCheckAfter) {
       const settings = await loadSiteSettings(this.env.DB);
       const scheduleState = getWssReportScheduleState(settings);
       if (!scheduleState.configured) {
@@ -1384,8 +1456,10 @@ export class MetricsBroadcaster {
       }
       const nextHour = new Date();
       nextHour.setUTCMinutes(60, 0, 0);
-      attachment = { ...attachment, wssScheduleCheckAfter: nextHour.getTime() };
-      ws.serializeAttachment(attachment);
+      ws.serializeAttachment({
+        ...readAgentAttachment(ws, attachment),
+        wssScheduleCheckAfter: nextHour.getTime()
+      });
     }
 
     const data = this._normalizeAgentReportData(msg);
@@ -1439,7 +1513,12 @@ export class MetricsBroadcaster {
       this._cacheLatestReportUpdates(normalizedUpdates, reportTs);
     }
 
-    const persisted = await this._persistAgentHistoryIfDue(ws, context.attachment, {
+    const writeAttachment = readAgentAttachment(ws, context.attachment);
+    const writeIntervalMs = agentConfigPushedSince(context.attachment, writeAttachment)
+      ? writeAttachment.reportIntervalMs
+      : context.reportIntervalMs;
+    const persisted = await this._persistAgentHistoryIfDue(ws, writeAttachment, {
+      receivedAt,
       serverId: context.serverId,
       historyPartitionId: context.historyPartitionId,
       metrics: latestMetrics,
@@ -1447,14 +1526,31 @@ export class MetricsBroadcaster {
       regionCode: context.regionCode,
       timestamp: latestSample.ts,
       agentVersion: context.agentVersion,
-      reportIntervalMs: context.reportIntervalMs
+      reportIntervalMs: writeIntervalMs
     });
 
     const configAck = await this._buildAgentConfigAck(context);
+    const latestAttachment = readAgentAttachment(ws, context.attachment);
+    const configPushed = agentConfigPushedSince(attachment, latestAttachment);
+    const intervals = configPushed ? latestAttachment : context;
+    if (configPushed && intervals.reportIntervalMs !== writeIntervalMs && !persisted.flushing) {
+      // 仅重算按旧周期排定的等待时间，写入失败的重试间隔保持不变。
+      if (persisted.persisted === true) {
+        persisted.nextD1WriteAfterMs = historyWaitAfterWrite(receivedAt, intervals.reportIntervalMs);
+      } else if (persisted.throttled === true) {
+        // 用本帧的等待时间还原周期起点，避免读到其他帧刚更新的写入时间。
+        const lastWriteTs = receivedAt - (writeIntervalMs - persisted.nextD1WriteAfterMs);
+        // 新周期已经到期时，让空闲 Agent 在下一秒补报。
+        persisted.nextD1WriteAfterMs =
+          historyWaitBeforeWrite(lastWriteTs, intervals.reportIntervalMs, receivedAt) || 1000;
+      }
+    }
+    const ackRealtimeState = this._getAgentRealtimeState(Date.now());
     const nextWssReportAfterMs = this._getAgentNextWssReportAfterMs(
-      context.wssReportIntervalMs,
-      context.reportIntervalMs,
-      realtimeState
+      intervals.wssReportIntervalMs,
+      intervals.reportIntervalMs,
+      ackRealtimeState,
+      persisted
     );
     this._sendWsJson(ws, {
       type: 'ack',
@@ -1462,7 +1558,8 @@ export class MetricsBroadcaster {
       persisted: persisted.persisted,
       nextD1WriteAfterMs: persisted.nextD1WriteAfterMs,
       nextWssReportAfterMs,
-      ...(configAck || {})
+      // 并发推送已下发新配置，避免回执中的旧配置包覆盖它。
+      ...(configPushed ? null : configAck)
     });
   }
 

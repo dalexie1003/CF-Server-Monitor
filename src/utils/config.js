@@ -37,6 +37,9 @@ export const UPDATE_FRONTEND_SUBSCRIBER_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 // Agent WSS 上报策略：默认历史写入间隔、服务器配置缓存，以及无前端订阅时的最小上报间隔。
 export const AGENT_WSS_FRONTEND_BATCH_WINDOW_MS = 250;
 export const AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS = 30 * 1000;
+// 容忍上报抖动，同时避免 1 秒间隔的上一帧提前落库。
+export const AGENT_HISTORY_WRITE_GRACE_MS = 800;
+export const AGENT_HISTORY_WRITE_RETRY_AFTER_MS = 5 * 1000;
 export const AGENT_SERVER_DETAIL_TTL_MS = 120 * 1000;
 export const AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS = 30 * 1000;
 

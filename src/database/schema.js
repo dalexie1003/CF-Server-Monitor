@@ -610,7 +610,7 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
   const insertHistoryRow = async () => {
     const diskMetrics = flattenDiskMetrics(metrics);
 
-    await db.prepare(`
+    const result = await db.prepare(`
     INSERT INTO metrics_history (
       ${HISTORY_INSERT_COLUMNS.join(', ')}
     ) VALUES (
@@ -671,22 +671,29 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     parseFloat(metrics.net_rx_monthly) || 0,
     parseFloat(metrics.net_tx_monthly) || 0
     ).run();
+    if (result?.success === false) {
+      throw new Error(result.error || 'D1 history insert failed');
+    }
   };
 
   try {
     await insertHistoryRow();
+    return true;
   } catch (e) {
-    if (e?.message && /has no column/i.test(e.message)) {
-      console.warn('检测到数据库字段缺失，尝试添加缺失字段...');
-      await addHistoryColumns(db);
-      try {
-        await insertHistoryRow();
-      } catch (retryError) {
-        console.error('保存历史数据失败:', retryError);
-      }
-      return;
+    if (!/has no column/i.test(e?.message)) {
+      console.error('保存历史数据失败:', e);
+      return false;
     }
-    console.error('保存历史数据失败:', e);
+  }
+
+  console.warn('检测到数据库字段缺失，尝试添加缺失字段...');
+  try {
+    await addHistoryColumns(db);
+    await insertHistoryRow();
+    return true;
+  } catch (retryError) {
+    console.error('保存历史数据失败:', retryError);
+    return false;
   }
 }
 

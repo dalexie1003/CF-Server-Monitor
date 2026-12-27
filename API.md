@@ -449,9 +449,15 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
   ```json
   { "type": "ack", "ts": 1737638343000, "persisted": true, "nextD1WriteAfterMs": 30000, "nextWssReportAfterMs": 30000 }
   ```
-  `persisted` 表示本条消息是否触发 D1 历史写入；`nextD1WriteAfterMs` 是距离下一次允许写入 D1 的最短等待时间。WSS 首条成功指标会立即写入一次 D1，后续按该服务器 `report_interval` 控制写入频率（允许值沿用配置：`30/60/120/180` 秒；默认及异常回退 `30` 秒）。`nextWssReportAfterMs` 是服务端建议的下一次 WSS 上报间隔：有前端实时订阅时使用服务器 `wss_report_interval`；无前端访问时使用 `report_interval`，但最低为 `30` 秒，不区分资源告警缓存是否活跃。缺失或非法的 WSS 间隔回退为 `2` 秒。
+  `persisted` 表示本帧是否成功写入 D1。首帧立即尝试写入，后续从上次写入成功的帧到达服务端时起，按 `report_interval` 计时（`30/60/120/180` 秒，默认或异常时为 `30` 秒），允许提前最多 `800` 毫秒写入。
+
+  `nextD1WriteAfterMs` 表示距下次计划写入的剩余毫秒数。若已有写入正在进行，本帧样本留待下次合并，返回 `persisted: false` 和 `nextD1WriteAfterMs: 0`。若 D1 写入失败，服务端保留聚合样本和上次成功写入时间，保持连接，返回 `persisted: false` 和 `nextD1WriteAfterMs: 5000`。
+
+  `nextWssReportAfterMs` 是建议的下一次上报间隔。有前端实时订阅时使用 `wss_report_interval`（缺失或非法时为 `2` 秒）。无前端访问时通常使用 `report_interval`（最低 `30` 秒），不受资源告警缓存影响。若尚未到期或写入失败，空闲间隔缩短至 `nextD1WriteAfterMs` 向上取整后的整秒数，最低 `1` 秒且不超过正常空闲间隔。例如剩余 `1501` 毫秒时建议等待 `2000` 毫秒，写入失败时建议等待 `5` 秒。并发写入期间保持正常间隔。
+
   注意 `ua` 只随配置协商帧出现（Agent 首次上报、md5 变化或每 60 秒一次），不是每条 ack 都带。
-  新版 WSS Agent 可在握手 URL query 中携带 `config_schema=6` / `config_md5=<md5>`，也兼容握手 Header `X-Agent-Config-Schema: 6` 与 `X-Agent-Config-Md5` 记录当前配置状态；当某次上报消息携带 `config_schema: 6` / `config_md5` 时，ack 会同时返回动态配置协商字段。schema `3` / `4` / `5` Agent 仍会收到各自版本的兼容配置：
+  新版 WSS Agent 可在握手 URL query 中携带 `config_schema=6` / `config_md5=<md5>`，也兼容握手 Header `X-Agent-Config-Schema: 6` 与 `X-Agent-Config-Md5` 记录当前配置状态。上报消息携带 `config_schema: 6` / `config_md5` 时，`ack` 通常会返回动态配置协商字段。若服务端在处理本帧期间已主动推送最新的 `type: "config"` 帧，本次 `ack` 仅返回基础确认字段，省略 `config_schema`、`config_md5`、`has_config`、配置体和 `ua`，Agent 应保留已收到的新配置。
+  schema `3` / `4` / `5` Agent 仍会收到各自版本的兼容配置：
   ```json
   {
     "type": "ack",
@@ -516,7 +522,7 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 
 **副作用**
 
-1. `POST /update` 的 `metrics_history` 只写入本次请求中最新的一个样本；`wss://.../update` 首条成功指标立即写入一次，后续按服务器 `report_interval` 最多写入一次 D1。
+1. `POST /update` 的 `metrics_history` 只写入本次请求中最新的一个样本。`wss://.../update` 首帧立即尝试写入，此后按收帧时间和 `report_interval` 控制写入频率，容许提前 `800` 毫秒。并发上报的样本留待下次合并。写入失败不推进计时，空闲 Agent 按 `ack` 建议在 `5` 秒后重试。
 2. 触发 Durable Object `MetricsBroadcaster` 内部广播，统一发送 `{type:"batchUpdate", ts, updates:[...]}` 格式，前端按样本时间逐个回放。
 3. 写入 `request.cf.country`（或 `cf-ipcountry` Header）作为该条记录的 `region` 字段。~~服务端会统一转大写。~~ **2026-07-26 修订**：当前按原值入库；Cloudflare 的国家代码通常为大写，但自定义回退 Header 不会被规范化。
 
