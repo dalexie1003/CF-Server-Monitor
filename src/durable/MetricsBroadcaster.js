@@ -149,6 +149,10 @@ function firstDefined(...values) {
   return undefined;
 }
 
+function reportedConfigMd5(data) {
+  return firstDefined(data.config_md5, data.configMd5, data.agent_config_md5, data.agentConfigMd5);
+}
+
 function maskPublicIpFields(data) {
   if (!data || typeof data !== 'object') return data;
   let masked = data;
@@ -325,6 +329,8 @@ export class MetricsBroadcaster {
     this.resourceAlertCacheActiveUntil = 0;
     this.agentServerDetails = new Map();
     this.agentServerDetailVersions = new Map();
+    this.agentConfigChangeSeq = 0;
+    this.agentConfigPushVersions = new Map();
     this.agentHistoryWrites = new Map();
     this.standardAgentWebSocketCount = 0;
     this.standardAgentWebSockets = new Set();
@@ -505,7 +511,10 @@ export class MetricsBroadcaster {
   _sendWsJson(ws, payload) {
     try {
       ws.send(JSON.stringify(payload));
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   _acceptStandardAgentWebSocket(server, initialAttachment) {
@@ -669,12 +678,7 @@ export class MetricsBroadcaster {
       data.agentConfigSchema,
       data.schema_version
     );
-    const reportedMd5 = firstDefined(
-      data.config_md5,
-      data.configMd5,
-      data.agent_config_md5,
-      data.agentConfigMd5
-    );
+    const reportedMd5 = reportedConfigMd5(data);
     const requested = reportedSchema !== undefined || reportedMd5 !== undefined;
     const schema = normalizeConfigSchema(firstDefined(reportedSchema, attachment.configSchema));
     const md5 = normalizeConfigMd5(firstDefined(reportedMd5, attachment.configMd5));
@@ -832,8 +836,15 @@ export class MetricsBroadcaster {
       reportIntervalMs,
       wssReportIntervalMs,
       configSchema: agentConfig.schema,
-      configMd5: agentConfig.md5
+      configMd5: configPushed ? latestAttachment.configMd5 : agentConfig.md5
     };
+    // 仅显式上报的 MD5 可以确认推送；只带 schema 时协商会沿用附件中的 MD5。
+    if (
+      !configPushed && latestAttachment.pushedConfigMd5 && reportedConfigMd5(data) !== undefined &&
+      agentConfig.md5 === normalizeConfigMd5(latestAttachment.pushedConfigMd5)
+    ) {
+      delete nextAttachment.pushedConfigMd5;
+    }
     ws.serializeAttachment(nextAttachment);
 
     return {
@@ -910,6 +921,25 @@ export class MetricsBroadcaster {
     }
   }
 
+  _attachmentAfterConfigSend(attachment, md5, config) {
+    const nextAttachment = { ...attachment, pushedConfigMd5: normalizeConfigMd5(md5) };
+    if (!config) return nextAttachment;
+
+    const reportIntervalMs = this._normalizeAgentReportIntervalMs(config.report_interval);
+    if (reportIntervalMs) {
+      nextAttachment.reportIntervalMs = reportIntervalMs;
+    }
+    if (Object.prototype.hasOwnProperty.call(config, 'wss_report_interval')) {
+      const wssReportInterval = Number(config.wss_report_interval);
+      if (normalizeWssReportInterval(wssReportInterval) === wssReportInterval) {
+        nextAttachment.wssReportIntervalMs = wssReportInterval * 1000;
+      }
+    } else {
+      delete nextAttachment.wssReportIntervalMs;
+    }
+    return nextAttachment;
+  }
+
   _pushAgentConfigFrame(serverId, descriptors) {
     let delivered = 0;
     let matched = 0;
@@ -939,31 +969,13 @@ export class MetricsBroadcaster {
 
       const { configBody, configPayload, hasCorrection } = this._buildAgentConfigFrame(descriptor);
       const clientMd5 = normalizeConfigMd5(attachment.configMd5);
-      if (clientMd5 === descriptor.md5 && !hasCorrection) {
+      const pushedMd5 = attachment.pushedConfigMd5 ? normalizeConfigMd5(attachment.pushedConfigMd5) : '';
+      // A → B → A 时，即使 Agent 上次确认的是 A，也要覆盖尚未确认的 B。
+      if (clientMd5 === descriptor.md5 && (!pushedMd5 || pushedMd5 === descriptor.md5) && !hasCorrection) {
         continue;
       }
 
-      const nextAttachment = {
-        ...attachment,
-        configPushSeq: (Number(attachment.configPushSeq) || 0) + 1
-      };
-      const reportIntervalMs = this._normalizeAgentReportIntervalMs(descriptor.config?.report_interval);
-      if (reportIntervalMs) {
-        nextAttachment.reportIntervalMs = reportIntervalMs;
-      }
-      if (Object.prototype.hasOwnProperty.call(descriptor.config, 'wss_report_interval')) {
-        const wssReportInterval = Number(descriptor.config.wss_report_interval);
-        if (normalizeWssReportInterval(wssReportInterval) === wssReportInterval) {
-          nextAttachment.wssReportIntervalMs = wssReportInterval * 1000;
-        }
-      } else {
-        delete nextAttachment.wssReportIntervalMs;
-      }
-      if (typeof ws.serializeAttachment === 'function') {
-        ws.serializeAttachment(nextAttachment);
-      }
-
-      this._sendWsJson(ws, {
+      const sent = this._sendWsJson(ws, {
         type: 'config',
         ts: Date.now(),
         config_schema: descriptor.config.schema_version,
@@ -972,6 +984,12 @@ export class MetricsBroadcaster {
         config_body: configBody,
         payload: configPayload
       });
+      if (sent !== true) continue;
+      if (typeof ws.serializeAttachment === 'function') {
+        const nextAttachment = this._attachmentAfterConfigSend(attachment, descriptor.md5, descriptor.config);
+        nextAttachment.configPushSeq = (Number(attachment.configPushSeq) || 0) + 1;
+        ws.serializeAttachment(nextAttachment);
+      }
       delivered += 1;
     }
 
@@ -1046,6 +1064,8 @@ export class MetricsBroadcaster {
   }
 
   async _handleAgentConfigChanged(request) {
+    // 请求体可能乱序读完，按进入处理函数的顺序为同一服务器的刷新排序。
+    const requestSeq = ++this.agentConfigChangeSeq;
     let body = null;
     try {
       body = await request.json();
@@ -1084,28 +1104,42 @@ export class MetricsBroadcaster {
       });
     }
 
-    // 强制刷新会在发起查询前使旧版本失效。
-    const descriptor = await this._loadAgentConfigDescriptor(serverId, true, AGENT_CONFIG_SCHEMA_VERSION);
-    if (!descriptor) {
+    const respond = result => new Response(JSON.stringify({ ok: true, ...result }), {
+      headers: {
+        'Cache-Control': 'no-store',
+        'Content-Type': 'application/json'
+      }
+    });
+    const superseded = { matched: 0, delivered: 0, superseded: true };
+    if (requestSeq < (this.agentConfigPushVersions.get(serverId) || 0)) {
+      return respond(superseded);
+    }
+    this.agentConfigPushVersions.set(serverId, requestSeq);
+    const [serverDetail, settings] = await Promise.all([
+      this._getAgentServerDetail(serverId, true),
+      loadSiteSettings(this.env.DB, { forceRefresh: true })
+    ]);
+    if (this.agentConfigPushVersions.get(serverId) !== requestSeq) {
+      return respond(superseded);
+    }
+    if (!serverDetail) {
       return new Response(JSON.stringify({ error: 'server not found' }), {
         status: 404,
         headers: { 'Content-Type': 'application/json' }
       });
     }
 
-    const descriptors = new Map([[AGENT_CONFIG_SCHEMA_VERSION, descriptor]]);
-    for (let schemaVersion = AGENT_CONFIG_LEGACY_SCHEMA_VERSION; schemaVersion < AGENT_CONFIG_SCHEMA_VERSION; schemaVersion++) {
-      const legacyDescriptor = await this._loadAgentConfigDescriptor(serverId, false, schemaVersion);
-      if (legacyDescriptor) descriptors.set(schemaVersion, legacyDescriptor);
+    // 各版本共用同一份快照，异步计算 MD5 后再次确认本次推送仍是最新的。
+    const pending = [];
+    for (let schemaVersion = AGENT_CONFIG_LEGACY_SCHEMA_VERSION; schemaVersion <= AGENT_CONFIG_SCHEMA_VERSION; schemaVersion++) {
+      pending.push(describeAgentConfig(serverDetail, settings, schemaVersion));
     }
-
-    const result = this._pushAgentConfigFrame(serverId, descriptors);
-    return new Response(JSON.stringify({ ok: true, ...result }), {
-      headers: {
-        'Cache-Control': 'no-store',
-        'Content-Type': 'application/json'
-      }
-    });
+    const resolved = await Promise.all(pending);
+    const descriptors = new Map(resolved.map(descriptor => [descriptor.config.schema_version, descriptor]));
+    if (this.agentConfigPushVersions.get(serverId) !== requestSeq) {
+      return respond(superseded);
+    }
+    return respond(this._pushAgentConfigFrame(serverId, descriptors));
   }
 
   async _ackTrafficCorrection(serverId, data) {
@@ -1552,7 +1586,7 @@ export class MetricsBroadcaster {
       ackRealtimeState,
       persisted
     );
-    this._sendWsJson(ws, {
+    const ackFrame = {
       type: 'ack',
       ts: Date.now(),
       persisted: persisted.persisted,
@@ -1560,7 +1594,17 @@ export class MetricsBroadcaster {
       nextWssReportAfterMs,
       // 并发推送已下发新配置，避免回执中的旧配置包覆盖它。
       ...(configPushed ? null : configAck)
-    });
+    };
+    const ackSent = this._sendWsJson(ws, ackFrame);
+    if (ackSent && !configPushed && configAck?.has_config && configAck.config_md5) {
+      // ACK 也会下发配置，但只有主动推送才递增 configPushSeq。
+      const currentAttachment = readAgentAttachment(ws, latestAttachment);
+      if (!agentConfigPushedSince(latestAttachment, currentAttachment)) {
+        ws.serializeAttachment(this._attachmentAfterConfigSend(
+          currentAttachment, configAck.config_md5, configAck.payload
+        ));
+      }
+    }
   }
 
   async _handleAgentReportWebSocket(request, url) {

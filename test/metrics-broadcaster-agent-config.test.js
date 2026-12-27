@@ -5,10 +5,16 @@ import { MetricsBroadcaster } from '../src/durable/MetricsBroadcaster.js';
 import { getHistoryMetrics, handleUpdateWebSocketUpgrade, handleWebSocketUpgrade } from '../src/handlers/update.js';
 import { buildAuthCookie, generateToken } from '../src/middleware/auth.js';
 import { buildResourceAlertNotificationPayloads } from '../src/services/notification.js';
-import { serializeAgentConfig } from '../src/utils/agentConfig.js';
+import { describeAgentConfig, serializeAgentConfig } from '../src/utils/agentConfig.js';
 import { clearServerDetailCache, getServerDetail } from '../src/utils/cache.js';
-import { clearSiteSettingsCache, DEFAULT_NOTIFICATION_TEMPLATE, normalizeNotificationTemplate, normalizeResourceAlertRules } from '../src/utils/settings.js';
-import { UPDATE_MAX_REQUEST_BYTES } from '../src/utils/config.js';
+import {
+  clearSiteSettingsCache,
+  DEFAULT_NOTIFICATION_TEMPLATE,
+  loadSiteSettings,
+  normalizeNotificationTemplate,
+  normalizeResourceAlertRules
+} from '../src/utils/settings.js';
+import { SITE_SETTINGS_CACHE_TTL_MS, UPDATE_MAX_REQUEST_BYTES } from '../src/utils/config.js';
 import { HISTORY_INSERT_COLUMNS } from '../src/utils/historyFields.js';
 
 globalThis.WebSocketRequestResponsePair = class WebSocketRequestResponsePair {
@@ -88,7 +94,7 @@ function makeSettingsDb(settingsSource) {
           return {
             value: JSON.stringify({
               jwt_secret: 'x'.repeat(32),
-              ...(readSettings() || {})
+              ...(await readSettings() || {})
             })
           };
         },
@@ -101,6 +107,33 @@ function makeSettingsDb(settingsSource) {
       };
     }
   };
+}
+
+function makeDelayedRead(value) {
+  let notifyStarted, release;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  const paused = new Promise(resolve => { release = resolve; });
+  return {
+    started,
+    release,
+    async read() {
+      notifyStarted();
+      await paused;
+      return value;
+    }
+  };
+}
+
+function refreshAgentConfig(broadcaster, body = JSON.stringify({ serverId: 'server-1' })) {
+  return broadcaster._handleAgentConfigChanged(new Request('http://internal/agent-config-changed', {
+    method: 'POST', body, duplex: 'half'
+  }));
+}
+
+function reportAgentConfig(broadcaster, ws, md5) {
+  return broadcaster._handleAgentReportMessage(ws, JSON.stringify({
+    metrics: { cpu: 10 }, config_schema: 7, config_md5: md5
+  }), ws.deserializeAttachment());
 }
 
 function makeDescriptor(md5 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', schemaVersion = 7) {
@@ -915,6 +948,304 @@ test('WSS 推送配置时仅同步合法的历史写入间隔', () => {
   assert.equal(ws.deserializeAttachment().configPushSeq, 2);
 });
 
+test('WSS 连续配置刷新乱序完成时，仅推送最新快照的各版本配置', async t => {
+  clearSiteSettingsCache();
+  t.after(clearSiteSettingsCache);
+  const oldServer = { id: 'server-1', report_interval: 30, wss_report_interval: 1 };
+  const newServer = { ...oldServer, report_interval: 120, wss_report_interval: 3 };
+  const settings = { wss_report_enabled: 'true', custom_ct: '', custom_cu: '', custom_cm: '' };
+  const sockets = [makeAgentSocket({ configSchema: '7' }), makeAgentSocket({ configSchema: '5' })];
+  let settingsReads = 0;
+  const broadcaster = makeBroadcaster(sockets, {
+    DB: makeSettingsDb(() => {
+      settingsReads += 1;
+      return settingsReads === 1 ? { ...settings, custom_ct: 'old.example.com' } : settings;
+    })
+  });
+  const slow = makeDelayedRead(oldServer);
+  const reads = [];
+  broadcaster._getAgentServerDetail = (serverId, forceRefresh) => {
+    assert.equal(serverId, oldServer.id);
+    reads.push(forceRefresh);
+    return reads.length === 1 ? slow.read() : newServer;
+  };
+
+  const first = refreshAgentConfig(broadcaster);
+  await slow.started;
+  const latest = await refreshAgentConfig(broadcaster);
+  assert.equal(latest.status, 200);
+  assert.deepEqual(await latest.json(), { ok: true, matched: 2, delivered: 2 });
+  slow.release();
+  const stale = await first;
+  assert.equal(stale.status, 200);
+  assert.deepEqual(await stale.json(), { ok: true, matched: 0, delivered: 0, superseded: true });
+  assert.deepEqual(reads, [true, true]);
+  assert.equal(settingsReads, 2);
+  for (const ws of sockets) {
+    const attachment = ws.deserializeAttachment();
+    const expected = await describeAgentConfig(newServer, settings, attachment.configSchema);
+    assert.equal(ws.sent.length, 1);
+    assert.equal(ws.sent[0].payload.report_interval, 120);
+    assert.equal(ws.sent[0].payload.wss_report_interval, 3);
+    assert.equal(ws.sent[0].config_md5, expected.md5);
+    assert.equal(attachment.reportIntervalMs, 120_000);
+    assert.equal(attachment.wssReportIntervalMs, 3000);
+    assert.equal(attachment.pushedConfigMd5, expected.md5);
+  }
+});
+
+test('WSS 首个配置请求的 JSON 解析较慢时，不重复查询或推送', async t => {
+  t.after(clearSiteSettingsCache);
+  const ws = makeAgentSocket({ configSchema: '7' });
+  const broadcaster = makeBroadcaster([ws], { DB: makeSettingsDb({}) });
+  let reads = 0;
+  broadcaster._getAgentServerDetail = async () => {
+    reads += 1;
+    return { report_interval: 120, wss_report_interval: 3 };
+  };
+  const stream = new TransformStream();
+  const writer = stream.writable.getWriter();
+  const first = refreshAgentConfig(broadcaster, stream.readable);
+  const latest = await refreshAgentConfig(broadcaster);
+  assert.deepEqual(await latest.json(), { ok: true, matched: 1, delivered: 1 });
+  await writer.write(new TextEncoder().encode('{"serverId":"server-1"}'));
+  await writer.close();
+  const stale = await first;
+  assert.equal(stale.status, 200);
+  assert.deepEqual(await stale.json(), { ok: true, matched: 0, delivered: 0, superseded: true });
+  assert.equal(reads, 1);
+  assert.deepEqual(ws.sent.map(frame => frame.payload.report_interval), [120]);
+});
+
+test('WSS 仅最新配置查询返回 null 时响应 404，过期空结果返回 superseded', async t => {
+  t.after(clearSiteSettingsCache);
+  const broadcaster = makeBroadcaster([], { DB: makeSettingsDb({}) });
+  const slow = makeDelayedRead(null);
+  broadcaster._getAgentServerDetail = slow.read;
+  const first = refreshAgentConfig(broadcaster);
+  await slow.started;
+  broadcaster._getAgentServerDetail = async () => null;
+  const latest = await refreshAgentConfig(broadcaster);
+  assert.equal(latest.status, 404);
+  assert.deepEqual(await latest.json(), { error: 'server not found' });
+  slow.release();
+  const stale = await first;
+  assert.equal(stale.status, 200);
+  assert.deepEqual(await stale.json(), { ok: true, matched: 0, delivered: 0, superseded: true });
+});
+
+test('WSS 过期站点设置查询后返回，下一帧配置 ACK 仍使用最新节点', async t => {
+  clearSiteSettingsCache();
+  t.after(clearSiteSettingsCache);
+  const slow = makeDelayedRead({ custom_ct: 'old.example.com' });
+  let reads = 0;
+  const db = makeSettingsDb(() => {
+    reads += 1;
+    return reads === 1 ? slow.read() : { custom_ct: 'new.example.com' };
+  });
+  const ws = makeAgentSocket({ configSchema: '7', lastD1WriteTs: Date.now() });
+  const broadcaster = makeBroadcaster([ws], { DB: db });
+  broadcaster._getAgentServerDetail = async () => ({ history_partition_id: 42, report_interval: 60 });
+
+  const first = refreshAgentConfig(broadcaster);
+  await slow.started;
+  const latest = await refreshAgentConfig(broadcaster);
+  assert.deepEqual(await latest.json(), { ok: true, matched: 1, delivered: 1 });
+  assert.equal(ws.sent[0].payload.custom_ct, 'new.example.com');
+  slow.release();
+  const stale = await first;
+  assert.deepEqual(await stale.json(), { ok: true, matched: 0, delivered: 0, superseded: true });
+
+  await reportAgentConfig(broadcaster, ws, ws.sent[0].config_md5);
+  assert.deepEqual(ws.sent.map(frame => frame.type), ['config', 'ack']);
+  const ack = ws.sent[1];
+  assert.equal(ack.has_config, false);
+  assert.equal(ack.config_md5, ws.sent[0].config_md5);
+  assert.equal(ack.payload, undefined);
+  assert.equal(ack.config_body, undefined);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, undefined);
+  assert.equal(reads, 2);
+});
+
+test('清空站点设置缓存后，先前启动的查询不能重新填充缓存', async t => {
+  t.after(clearSiteSettingsCache);
+  const slow = makeDelayedRead({ custom_ct: 'old.example.com' });
+  const pending = loadSiteSettings(makeSettingsDb(slow.read), { forceRefresh: true });
+  await slow.started;
+  clearSiteSettingsCache();
+  slow.release();
+  await pending;
+  const settings = await loadSiteSettings(makeSettingsDb({ custom_ct: 'new.example.com' }));
+  assert.equal(settings.custom_ct, 'new.example.com');
+});
+
+test('过期站点设置查询失败时返回新缓存，且不缩短它的有效期', async t => {
+  clearSiteSettingsCache();
+  t.after(clearSiteSettingsCache);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(console, 'error', () => {});
+  const slow = makeDelayedRead();
+  const pending = loadSiteSettings(makeSettingsDb(async () => {
+    await slow.read();
+    throw new Error('D1_ERROR');
+  }), { forceRefresh: true });
+  await slow.started;
+  now += SITE_SETTINGS_CACHE_TTL_MS / 2;
+  const db = makeSettingsDb({ custom_ct: 'new.example.com' });
+  const latest = await loadSiteSettings(db, { forceRefresh: true });
+  slow.release();
+  assert.equal(await pending, latest);
+  now += SITE_SETTINGS_CACHE_TTL_MS / 2;
+  assert.equal(await loadSiteSettings(db), latest);
+});
+
+test('WSS 配置 A → B → A 时，在途旧帧不能让回切 A 的推送被去重', async () => {
+  const settings = { wss_report_enabled: 'true' };
+  const a = await describeAgentConfig({ report_interval: 60 }, settings);
+  const b = await describeAgentConfig({ report_interval: 30 }, settings);
+  const ws = makeAgentSocket({ configSchema: '7', configMd5: a.md5, reportIntervalMs: 60_000 });
+  const broadcaster = makeBroadcaster([ws]);
+  broadcaster._getAgentServerDetail = async () => ({ history_partition_id: 42 });
+
+  assert.equal(broadcaster._pushAgentConfigFrame('server-1', b).delivered, 1);
+  assert.equal(ws.deserializeAttachment().configMd5, a.md5);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, b.md5);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 30_000);
+
+  await broadcaster._resolveAgentContext(ws, ws.deserializeAttachment(), { config_md5: a.md5 });
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, b.md5);
+  assert.equal(broadcaster._pushAgentConfigFrame('server-1', a).delivered, 1);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 60_000);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, a.md5);
+  assert.equal(broadcaster._pushAgentConfigFrame('server-1', a).delivered, 0);
+  await broadcaster._resolveAgentContext(ws, ws.deserializeAttachment(), {});
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, a.md5);
+  await broadcaster._resolveAgentContext(ws, ws.deserializeAttachment(), { config_schema: 7 });
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, a.md5);
+  assert.deepEqual(ws.sent.map(frame => frame.config_md5), [b.md5, a.md5]);
+  assert.equal(ws.sent[1].payload.report_interval, 60);
+  assert.equal(ws.deserializeAttachment().configPushSeq, 2);
+});
+
+test('WSS 配置 B 刷新挂起期间由 ACK 下发 B，立即回切 A 仍须推送', async t => {
+  clearSiteSettingsCache();
+  t.after(clearSiteSettingsCache);
+  const db = makeSettingsDb({ wss_report_enabled: 'true' });
+  const settings = await loadSiteSettings(db);
+  const serverA = { history_partition_id: 42, report_interval: 60, wss_report_interval: 2 };
+  const serverB = { ...serverA, report_interval: 30, wss_report_interval: 1 };
+  const a = await describeAgentConfig(serverA, settings);
+  const b = await describeAgentConfig(serverB, settings);
+  const ws = makeAgentSocket({
+    configSchema: '7', configMd5: a.md5, configPushSeq: 4,
+    reportIntervalMs: 60_000, lastD1WriteTs: Date.now()
+  });
+  const broadcaster = makeBroadcaster([ws], { DB: db });
+  const slow = makeDelayedRead(serverB);
+  broadcaster._getAgentServerDetail = (_id, forceRefresh) => forceRefresh ? slow.read() : serverB;
+  const pending = refreshAgentConfig(broadcaster);
+  await slow.started;
+  await reportAgentConfig(broadcaster, ws, a.md5);
+  assert.equal(ws.sent[0].type, 'ack');
+  assert.equal(ws.sent[0].has_config, true);
+  assert.equal(ws.sent[0].config_md5, b.md5);
+  assert.equal(ws.sent[0].payload.report_interval, 30);
+  const afterAck = ws.deserializeAttachment();
+  assert.equal(afterAck.configMd5, a.md5);
+  assert.equal(afterAck.pushedConfigMd5, b.md5);
+  assert.equal(afterAck.configPushSeq, 4);
+  assert.equal(afterAck.reportIntervalMs, 30_000);
+  assert.equal(afterAck.wssReportIntervalMs, 1000);
+
+  broadcaster._getAgentServerDetail = async () => serverA;
+  const rollback = await refreshAgentConfig(broadcaster);
+  assert.deepEqual(await rollback.json(), { ok: true, matched: 1, delivered: 1 });
+  slow.release();
+  const stale = await pending;
+  assert.deepEqual(await stale.json(), { ok: true, matched: 0, delivered: 0, superseded: true });
+  assert.deepEqual(ws.sent.map(frame => frame.type), ['ack', 'config']);
+  assert.equal(ws.sent[1].config_md5, a.md5);
+  assert.equal(ws.sent[1].payload.report_interval, 60);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, a.md5);
+  assert.equal(ws.deserializeAttachment().configPushSeq, 5);
+});
+
+test('WSS 回切配置发送失败时不提交附件，重试仍能下发', t => {
+  const a = makeDescriptor('a'.repeat(32));
+  const ws = makeAgentSocket({
+    configSchema: '7', configMd5: a.md5, configPushSeq: 1,
+    pushedConfigMd5: 'b'.repeat(32), reportIntervalMs: 30_000, wssReportIntervalMs: 1000
+  });
+  const broadcaster = makeBroadcaster([ws]);
+  const before = { ...ws.deserializeAttachment() };
+  t.mock.method(ws, 'send', () => { throw new Error('send failed'); }, { times: 1 });
+  assert.deepEqual(broadcaster._pushAgentConfigFrame('server-1', a), { matched: 1, delivered: 0 });
+  assert.deepEqual(ws.deserializeAttachment(), before);
+  assert.deepEqual(broadcaster._pushAgentConfigFrame('server-1', a), { matched: 1, delivered: 1 });
+  assert.deepEqual(ws.sent.map(frame => frame.config_md5), [a.md5]);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, a.md5);
+  assert.equal(ws.deserializeAttachment().configPushSeq, 2);
+});
+
+test('WSS 配置 ACK 发送失败时不记录下发，下一帧可重试', async t => {
+  const ws = makeAgentSocket({ configSchema: '7', lastD1WriteTs: Date.now() });
+  const broadcaster = makeBroadcaster([ws]);
+  broadcaster._getAgentServerDetail = async () => ({ history_partition_id: 42 });
+  const b = makeDescriptor();
+  broadcaster._loadAgentConfigDescriptor = async () => b;
+  t.mock.method(ws, 'send', () => { throw new Error('send failed'); }, { times: 1 });
+  await reportAgentConfig(broadcaster, ws, 'none');
+  assert.equal(ws.sent.length, 0);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, undefined);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 30_000);
+  await reportAgentConfig(broadcaster, ws, 'none');
+  assert.equal(ws.sent[0].has_config, true);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, b.md5);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 60_000);
+  assert.equal(ws.deserializeAttachment().configPushSeq, undefined);
+});
+
+test('WSS 配置 ACK 发送期间发生新推送，ACK 不能覆盖新推送记录', async () => {
+  const ws = makeAgentSocket({ configSchema: '7', lastD1WriteTs: Date.now() });
+  const broadcaster = makeBroadcaster([ws]);
+  broadcaster._getAgentServerDetail = async () => ({ history_partition_id: 42 });
+  const b = makeDescriptor();
+  const c = await describeAgentConfig({ report_interval: 120 }, { wss_report_enabled: 'true' });
+  broadcaster._loadAgentConfigDescriptor = async () => b;
+  const send = ws.send.bind(ws);
+  ws.send = message => {
+    send(message);
+    if (ws.sent.at(-1).type === 'ack') broadcaster._pushAgentConfigFrame('server-1', c);
+  };
+  await reportAgentConfig(broadcaster, ws, 'none');
+  assert.deepEqual(ws.sent.map(frame => frame.config_md5), [b.md5, c.md5]);
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, c.md5);
+  assert.equal(ws.deserializeAttachment().configPushSeq, 1);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 120_000);
+});
+
+test('WSS 仅在推送后收到 Agent 的匹配确认时清除 pushedConfigMd5', async () => {
+  const b = await describeAgentConfig({ report_interval: 30 }, { wss_report_enabled: 'true' });
+  const ws = makeAgentSocket({ configSchema: '7', configMd5: 'none' });
+  const broadcaster = makeBroadcaster([ws]);
+  broadcaster._getAgentServerDetail = async () => ({ history_partition_id: 42 });
+  const report = () => broadcaster._resolveAgentContext(ws, ws.deserializeAttachment(), { config_md5: b.md5 });
+
+  // 即使 MD5 相同，推送前已开始处理的上报也不能确认这次推送。
+  const pending = report();
+  assert.equal(broadcaster._pushAgentConfigFrame('server-1', b).delivered, 1);
+  await pending;
+  assert.equal(ws.deserializeAttachment().configMd5, 'none');
+  assert.equal(ws.deserializeAttachment().pushedConfigMd5, b.md5);
+
+  await report();
+  assert.equal(ws.deserializeAttachment().configMd5, b.md5);
+  assert.equal(Object.hasOwn(ws.deserializeAttachment(), 'pushedConfigMd5'), false);
+  assert.equal(broadcaster._pushAgentConfigFrame('server-1', b).delivered, 0);
+  assert.equal(ws.sent.length, 1);
+});
+
 test('WSS 查询服务器期间推送配置时，旧上报不能覆盖新间隔和并发写入时间', async () => {
   const ws = makeAgentSocket({ configSchema: '7', reportIntervalMs: 60_000 });
   const broadcaster = makeBroadcaster([ws]);
@@ -1066,6 +1397,8 @@ test('WSS 生成配置回执期间再次推送配置，实时 ack 采用最新 W
   assert.deepEqual(ws.sent.map(frame => frame.type), ['config', 'ack']);
   assert.equal(ws.sent[1].nextWssReportAfterMs, 1000);
   assert.equal(ws.sent[1].has_config, undefined);
+  assert.equal(ws.deserializeAttachment().reportIntervalMs, 30_000);
+  assert.equal(ws.deserializeAttachment().wssReportIntervalMs, 1000);
 });
 
 test('WSS agent config push keeps legacy schema without connection mode', () => {

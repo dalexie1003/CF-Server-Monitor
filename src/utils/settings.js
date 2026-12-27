@@ -105,6 +105,7 @@ const RESOURCE_ALERT_CONNECTION_THRESHOLD_MAX = 10000000;
 const BYTES_PER_MEGABIT = 1000 * 1000 / 8;
 let cachedSiteSettings = null;
 let siteSettingsCacheExpiry = 0;
+let siteSettingsCacheVersion = 0;
 let cachedAppearanceOptions = null;
 let appearanceOptionsCacheExpiry = 0;
 
@@ -753,6 +754,8 @@ export async function loadSiteSettings(db, options = {}) {
   }
   debug('Settings缓存更新');
 
+  // 新查询或清空缓存都会使在途查询失去写回资格。
+  const loadVersion = ++siteSettingsCacheVersion;
   const result = { ...defaults };
   let siteOptions = null;
 
@@ -801,17 +804,22 @@ export async function loadSiteSettings(db, options = {}) {
     if (cachedSiteSettings) {
       // 保留上次配置，避免 D1 抖动把通知等设置重置为默认值。
       // 沿用 120s 刷新间隔，防止缓存过期后每次请求都重试 D1；强制刷新仍可提前恢复。
-      siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
+      if (loadVersion === siteSettingsCacheVersion) {
+        siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
+      }
       return cachedSiteSettings;
     }
   }
 
-  cachedSiteSettings = result;
-  siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
+  if (loadVersion === siteSettingsCacheVersion) {
+    cachedSiteSettings = result;
+    siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
+  }
   return result;
 }
 
 export function clearSiteSettingsCache() {
+  siteSettingsCacheVersion += 1;
   cachedSiteSettings = null;
   siteSettingsCacheExpiry = 0;
 }
