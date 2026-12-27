@@ -521,11 +521,13 @@ test('首页概览分列显示在线和离线数、时钟、双向速率和流�
   const cards = (await overview()).split(/<(?:div|button)\b[^>]*class="surface overview-item[^>]*>/).slice(1).map(overviewMetrics)
   assert.deepEqual(cards.map(card => card.length), [2, 2, 2])
   const [[counts, clock], speed, traffic] = cards
-  assert.match(counts, /class="overview-label"[^]*?<\/svg>\s*Online\s*<\/span>/)
-  assert.match(counts, /class="overview-number overview-counts"[^>]*><b class="positive"[^>]*>1<\/b>/)
-  assert.match(counts, /<span title="Total nodes"[^>]*> \/ 1<\/span><small[^>]*>Offline 0<\/small>/)
+  assert.match(counts, /class="overview-label"[^]*?<\/svg><span title="Online"[^>]*>Online<\/span>/)
+  assert.match(counts, /class="overview-number overview-counts"[^>]*><span class="overview-ratio"[^>]*><b class="positive"[^>]*>1<\/b>/)
+  assert.match(counts, /<span class="overview-total" title="Total nodes"[^>]*>\/ 1<\/span><\/span><span class="overview-offline"[^>]*>Offline <b[^>]*>0<\/b><\/span>/)
   assert.doesNotMatch(counts, /negative/)
-  assert.match(clock, /Current time<\/span><span class="overview-number"[^>]*><time[^>]*>\d{2}:\d{2}:\d{2}<\/time>/)
+  assert.match(clock, /title="Current time"[^>]*><span[^>]*>Current time<\/span><\/span><span class="overview-number"[^>]*><time[^>]*>\d{2}:\d{2}:\d{2}<\/time>/)
+  assert.match(speed[1], /class="overview-label" title="Upload speed"/)
+  assert.match(traffic[1], /class="overview-label" title="Outbound traffic"/)
   assert.deepEqual(speed.map(metricPair), [
     ['Download speed', '↓ 102.4 MB/s'], ['Upload speed', '↑ 512 KB/s']
   ])
@@ -535,10 +537,12 @@ test('首页概览分列显示在线和离线数、时钟、双向速率和流�
   page.servers[0].report_timestamp = now - day
   try {
     await setLanguage('zh')
-    assert.match(await overview(), /<small class="negative"[^>]*>离线 1<\/small>/)
+    assert.match(await overview(), /<span class="(?:negative overview-offline|overview-offline negative)"[^>]*>离线 <b[^>]*>1<\/b><\/span>/)
     page.servers[0].report_timestamp = now
+    page.servers.push(...[2, 3, 4].map(id => ({ id: String(id), report_timestamp: now })))
     const online = await overview()
-    assert.match(online, /<small[^>]*>离线 0<\/small>/)
+    assert.match(online, /class="overview-ratio"[^>]*><b class="positive"[^>]*>4<\/b><span class="overview-total"[^>]*>\/ 4<\/span><\/span>/)
+    assert.match(online, /<span class="overview-offline"[^>]*>离线 <b[^>]*>0<\/b><\/span>/)
     assert.doesNotMatch(online, /negative/)
   } finally {
     await setLanguage('en')
@@ -557,7 +561,7 @@ test('财务概览整卡打开弹窗，剩余价值和月均支出同步切换�
   const checkAmounts = async (remaining, monthly) => {
     const html = await renderToString(createSSRApp({ render: () => (button = renderButton(page, [])) }))
     assert.match(html, /<button type="button" class="surface overview-item finance-trigger" aria-haspopup="dialog">/)
-    assert.match(html, /Monthly Avg\s*<span class="down" aria-hidden="true">↗<\/span>/)
+    assert.match(html, /class="overview-label" title="Monthly Avg"><span>Monthly Avg<\/span><span class="down finance-arrow" aria-hidden="true">↗<\/span>/)
     assert.doesNotMatch(html, /CNY|USD/)
     assert.deepEqual(overviewMetrics(html).map(metricPair), [
       ['Remaining value', remaining], ['Monthly Avg ↗', monthly]
@@ -578,18 +582,34 @@ test('财务概览整卡打开弹窗，剩余价值和月均支出同步切换�
   await checkAmounts('¥60.00', '¥120.00')
 })
 
-test('概览桌面并排分栏，平板和手机保留双列网格，手机卡内上下堆叠', () => {
+test('概览桌面双栏左对齐，平板和手机保留双列网格，手机次指标单行两端对齐', () => {
   const [desktop, narrow] = dashboardSource.split('@media (max-width: 1020px)')
   const [tablet, mobile] = narrow.split('@media (max-width: 639px)')
   assert.match(desktop, /\.overview\s*\{[^}]*grid-auto-flow: column;[^}]*grid-auto-columns: minmax\(0, 1fr\)/)
   assert.match(desktop, /\.overview-item\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
-  assert.match(desktop, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 1px solid var\(--line\)[^}]*text-align: right/)
+  assert.match(desktop, /\.overview-online\s*\{[^}]*grid-template-columns: minmax\(0, 1\.22fr\) minmax\(0, 1fr\)/)
+  assert.match(desktop, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 1px solid var\(--line\)[^}]*text-align: left/)
+  assert.match(desktop, /\.overview-metric \+ \.overview-metric \.overview-label\s*\{[^}]*justify-content: flex-start/)
+  assert.doesNotMatch(desktop, /\.overview-metric \+ \.overview-metric(?: \.overview-label)?\s*\{[^}]*(?:text-align: right|justify-content: flex-end)/)
   assert.match(desktop, /\.overview-number\s*\{[^}]*font-variant-numeric: tabular-nums/)
+  assert.match(desktop, /\.overview-counts\s*\{[^}]*display: flex;[^}]*align-items: baseline;[^}]*flex-wrap: wrap/)
+  assert.match(desktop, /\.overview-ratio\s*\{[^}]*display: inline-flex;[^}]*align-items: baseline;[^}]*white-space: nowrap/)
+  assert.match(desktop, /\.overview-total, \.overview-offline\s*\{[^}]*font-size: \.72em;[^}]*line-height: 1\.2;/)
+  assert.match(desktop, /\.overview-offline b\s*\{[^}]*font-size: inherit;[^}]*font-weight: 600;[^}]*color: inherit/)
+  assert.match(desktop, /\.finance-arrow\s*\{[^}]*flex: none;[^}]*margin-inline-start: auto/)
   assert.match(tablet, /\.overview\s*\{[^}]*grid-auto-flow: row;[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
   assert.match(tablet, /\.overview-item:last-child:nth-child\(odd\)\s*\{[^}]*grid-column: 1 \/ -1/)
   assert.doesNotMatch(mobile, /\.overview\s*\{[^}]*grid-template-columns:/)
+  assert.match(mobile, /\.overview\s*\{[^}]*gap: 9px/)
   assert.match(mobile, /\.overview-item\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/)
-  assert.match(mobile, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 0;[^}]*padding-inline-start: 0;[^}]*text-align: left/)
+  assert.match(mobile, /\.overview-counts\s*\{[^}]*justify-content: space-between;[^}]*align-items: baseline/)
+  assert.match(mobile, /\.overview-total, \.overview-offline\s*\{[^}]*font-size: max\(13px, \.72em\)/)
+  assert.match(mobile, /\.overview-metric \+ \.overview-metric\s*\{[^}]*display: flex;[^}]*align-items: baseline;[^}]*justify-content: space-between;/)
+  assert.match(mobile, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 0;\s*padding-inline-start: 0;\s*border-block-start: 1px solid var\(--line\)/)
+  assert.match(mobile, /\.overview-metric \+ \.overview-metric \.overview-label\s*\{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/)
+  assert.match(mobile, /\.overview-metric \+ \.overview-metric \.overview-number\s*\{[^}]*font-size: 13px;[^}]*white-space: nowrap;[^}]*text-align: right/)
+  assert.match(mobile, /\.finance-trigger \.overview-metric:first-child \.overview-label\s*\{[^}]*padding-inline-end: 18px/)
+  assert.match(mobile, /\.finance-arrow\s*\{[^}]*position: absolute;[^}]*inset-block-start: 10px;[^}]*inset-inline-end: 10px/)
 })
 
 test('首页筛选栏在网格和表格上方提供搜索、六种排序和键盘操作', async t => {
