@@ -501,6 +501,97 @@ test('首页导航保留三种视图和可选货币切换，不再包含搜索�
   assert.doesNotMatch(await renderComponent('components/GlassNavbar', { ...props, showPrice: false }), /navbar-currency/)
 })
 
+const dashboardSource = readFileSync(new URL('../src/frontend/views/Dashboard.vue', import.meta.url), 'utf8')
+const overviewMetrics = html => html.split(/<span class="overview-metric"[^>]*>/).slice(1)
+const metricPair = metric => metric.split(/<span class="overview-number"[^>]*>/)
+  .map(part => part.replace(/<[^>]*>/g, ' ').trim().replace(/\s+/g, ' '))
+
+test('首页概览分列显示在线和离线数、时钟、双向速率和流量', async t => {
+  t.mock.method(Date, 'now', () => now)
+  const server = {
+    id: 'node', report_timestamp: now, net_in_speed: 102.4 * 1024 ** 2, net_out_speed: 512 * 1024,
+    net_rx: 1.5 * 1024 ** 4, net_tx: 902.5 * 1024 ** 3
+  }
+  const { mount } = frontendFixture(t, {}, url => Response.json({
+    servers: url.startsWith(bases[0]) ? [server] : [], sysConfig: { show_price: false }
+  }))
+  const page = await mount('views/Dashboard')
+  const overview = async () => (await renderComponent('views/Dashboard', {}, page))
+    .match(/<div class="overview"[^]*?(?=<div class="filter-tools")/)[0]
+  const cards = (await overview()).split(/<(?:div|button)\b[^>]*class="surface overview-item[^>]*>/).slice(1).map(overviewMetrics)
+  assert.deepEqual(cards.map(card => card.length), [2, 2, 2])
+  const [[counts, clock], speed, traffic] = cards
+  assert.match(counts, /class="overview-label"[^]*?<\/svg>\s*Online\s*<\/span>/)
+  assert.match(counts, /class="overview-number overview-counts"[^>]*><b class="positive"[^>]*>1<\/b>/)
+  assert.match(counts, /<span title="Total nodes"[^>]*> \/ 1<\/span><small[^>]*>Offline 0<\/small>/)
+  assert.doesNotMatch(counts, /negative/)
+  assert.match(clock, /Current time<\/span><span class="overview-number"[^>]*><time[^>]*>\d{2}:\d{2}:\d{2}<\/time>/)
+  assert.deepEqual(speed.map(metricPair), [
+    ['Download speed', '↓ 102.4 MB/s'], ['Upload speed', '↑ 512 KB/s']
+  ])
+  assert.deepEqual(traffic.map(metricPair), [
+    ['Inbound traffic', '↓ 1.5 TB'], ['Outbound traffic', '↑ 902.5 GB']
+  ])
+  page.servers[0].report_timestamp = now - day
+  try {
+    await setLanguage('zh')
+    assert.match(await overview(), /<small class="negative"[^>]*>离线 1<\/small>/)
+    page.servers[0].report_timestamp = now
+    const online = await overview()
+    assert.match(online, /<small[^>]*>离线 0<\/small>/)
+    assert.doesNotMatch(online, /negative/)
+  } finally {
+    await setLanguage('en')
+  }
+})
+
+test('财务概览整卡打开弹窗，剩余价值和月均支出同步切换货币', async t => {
+  t.mock.method(Date, 'now', () => now)
+  const server = { id: 'node', price: '120', currency: 'CNY', billing_cycle: 'month', expire_date: dateAfter(15) }
+  const { mount } = frontendFixture(t, {}, url => url.endsWith('/api/servers')
+    ? Response.json({ servers: url.startsWith(bases[0]) ? [server] : [], sysConfig: { show_price: true } })
+    : Response.json({ rates: { USD: 0.15 } }))
+  const page = await mount('views/Dashboard')
+  const renderButton = compile(dashboardSource.match(/<button\s+v-if="sysConfig\.show_price[^]*?<\/button>/)[0])
+  let button
+  const checkAmounts = async (remaining, monthly) => {
+    const html = await renderToString(createSSRApp({ render: () => (button = renderButton(page, [])) }))
+    assert.match(html, /<button type="button" class="surface overview-item finance-trigger" aria-haspopup="dialog">/)
+    assert.match(html, /Monthly Avg\s*<span class="down" aria-hidden="true">↗<\/span>/)
+    assert.doesNotMatch(html, /CNY|USD/)
+    assert.deepEqual(overviewMetrics(html).map(metricPair), [
+      ['Remaining value', remaining], ['Monthly Avg ↗', monthly]
+    ])
+    assert.equal(page.financeItems[2].amount, page.monthlyAverageCost)
+  }
+  await checkAmounts('¥60.00', '¥120.00')
+  const showModal = t.mock.fn()
+  page.financeDialog = { showModal }
+  await button.props.onClick()
+  assert.equal(showModal.mock.callCount(), 1)
+  page.handleCurrencyChange('USD')
+  await checkAmounts('$9.00', '$18.00')
+  const html = await renderComponent('views/Dashboard', {}, page)
+  assert.equal(html.match(/class="surface overview-item/g).length, 4)
+  assert.match(html, /class="finance-figures"[^]*?Monthly Avg<\/span><strong[^>]*>\$18\.00<\/strong>/)
+  page.handleCurrencyChange('CNY')
+  await checkAmounts('¥60.00', '¥120.00')
+})
+
+test('概览桌面并排分栏，平板和手机保留双列网格，手机卡内上下堆叠', () => {
+  const [desktop, narrow] = dashboardSource.split('@media (max-width: 1020px)')
+  const [tablet, mobile] = narrow.split('@media (max-width: 639px)')
+  assert.match(desktop, /\.overview\s*\{[^}]*grid-auto-flow: column;[^}]*grid-auto-columns: minmax\(0, 1fr\)/)
+  assert.match(desktop, /\.overview-item\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
+  assert.match(desktop, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 1px solid var\(--line\)[^}]*text-align: right/)
+  assert.match(desktop, /\.overview-number\s*\{[^}]*font-variant-numeric: tabular-nums/)
+  assert.match(tablet, /\.overview\s*\{[^}]*grid-auto-flow: row;[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/)
+  assert.match(tablet, /\.overview-item:last-child:nth-child\(odd\)\s*\{[^}]*grid-column: 1 \/ -1/)
+  assert.doesNotMatch(mobile, /\.overview\s*\{[^}]*grid-template-columns:/)
+  assert.match(mobile, /\.overview-item\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/)
+  assert.match(mobile, /\.overview-metric \+ \.overview-metric\s*\{[^}]*border-inline-start: 0;[^}]*padding-inline-start: 0;[^}]*text-align: left/)
+})
+
 test('首页筛选栏在网格和表格上方提供搜索、六种排序和键盘操作', async t => {
   const { mount } = frontendFixture(t, {}, url => Response.json({
     servers: url.startsWith(bases[0]) ? nodes : [], sysConfig: { show_price: false }

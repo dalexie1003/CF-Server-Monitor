@@ -15,46 +15,67 @@
       <div v-if="isLoading" class="page-message surface" role="status">{{ trans.loading || (isZh ? '正在加载…' : 'Loading…') }}</div>
       <template v-else>
         <div v-if="dashboardThemeOptions.show_overview" class="overview">
-          <div v-if="dashboardThemeOptions.show_overview_online" class="surface overview-item">
-            <span class="overview-label">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
-              {{ trans.overviewOnline || (isZh ? '节点在线' : 'Online') }}
+          <div v-if="dashboardThemeOptions.show_overview_online" class="surface overview-item overview-online">
+            <span class="overview-metric">
+              <span class="overview-label">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+                {{ trans.overviewOnline || (isZh ? '在线节点' : 'Online') }}
+              </span>
+              <span class="overview-number overview-counts">
+                <b class="positive">{{ stats.online }}</b>
+                <span :title="trans.overviewTotalNodes || trans.totalServers"> / {{ stats.total }}</span>
+                <small :class="{ negative: stats.offline > 0 }">{{ offlineCountText }}</small>
+              </span>
             </span>
-            <div class="overview-number">
-              <b class="positive">{{ stats.online }}</b>
-              <span :title="trans.overviewTotalNodes || trans.totalServers"> / {{ stats.total }}</span>
-            </div>
-            <div class="overview-foot">
-              <span :class="{ negative: stats.offline > 0 }">{{ offlineCountText }}</span>
-              <time>{{ clock }}</time>
-            </div>
+            <span class="overview-metric">
+              <span class="overview-label">{{ trans.overviewCurrentTime || (isZh ? '当前时间' : 'Current time') }}</span>
+              <span class="overview-number"><time>{{ clock }}</time></span>
+            </span>
           </div>
           <div v-if="dashboardThemeOptions.show_overview_speed" class="surface overview-item">
-            <span class="overview-label">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="1.5"/></svg>
-              {{ trans.overviewSpeed || trans.realtimeSpeed || (isZh ? '实时网速' : 'Live speed') }}
+            <span class="overview-metric">
+              <span class="overview-label">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="1.5"/></svg>
+                {{ trans.overviewSpeedDown || (isZh ? '下行速率' : 'Download speed') }}
+              </span>
+              <span class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.speedIn) }}/s</span>
             </span>
-            <div class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.speedIn) }}/s</div>
-            <div class="overview-foot"><span><b class="positive">↑</b> {{ formatBytes(stats.speedOut) }}/s</span></div>
+            <span class="overview-metric">
+              <span class="overview-label">{{ trans.overviewSpeedUp || (isZh ? '上行速率' : 'Upload speed') }}</span>
+              <span class="overview-number"><b class="positive">↑</b> {{ formatBytes(stats.speedOut) }}/s</span>
+            </span>
           </div>
           <div v-if="dashboardThemeOptions.show_overview_traffic" class="surface overview-item">
-            <span class="overview-label">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m5 10V4m6 16v-7m5 7V7"/></svg>
-              {{ trans.overviewTraffic || trans.totalTraffic || (isZh ? '累计流量' : 'Traffic') }}
+            <span class="overview-metric">
+              <span class="overview-label">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10m5 10V4m6 16v-7m5 7V7"/></svg>
+                {{ trans.overviewTrafficDown || (isZh ? '下行流量' : 'Download traffic') }}
+              </span>
+              <span class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.rx) }}</span>
             </span>
-            <div class="overview-number"><b class="down">↓</b> {{ formatBytes(stats.rx) }}</div>
-            <div class="overview-foot"><span><b class="positive">↑</b> {{ formatBytes(stats.tx) }}</span></div>
+            <span class="overview-metric">
+              <span class="overview-label">{{ trans.overviewTrafficUp || (isZh ? '上行流量' : 'Upload traffic') }}</span>
+              <span class="overview-number"><b class="positive">↑</b> {{ formatBytes(stats.tx) }}</span>
+            </span>
           </div>
           <button
             v-if="sysConfig.show_price && dashboardThemeOptions.show_overview_value"
             type="button" class="surface overview-item finance-trigger" aria-haspopup="dialog" @click="openFinance"
           >
-            <span class="overview-label">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8V5H5a2 2 0 0 0 0 4h16v11H5a2 2 0 0 1-2-2V7m18 6h-5v3h5"/></svg>
-              {{ trans.overviewValue || trans.remainingValue || (isZh ? '剩余价值' : 'Remaining value') }}
+            <span class="overview-metric">
+              <span class="overview-label">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8V5H5a2 2 0 0 0 0 4h16v11H5a2 2 0 0 1-2-2V7m18 6h-5v3h5"/></svg>
+                {{ trans.overviewValue || trans.remainingValue || (isZh ? '剩余价值' : 'Remaining value') }}
+              </span>
+              <span class="overview-number">{{ remainingValue.symbol }}{{ remainingValue.value }}</span>
             </span>
-            <div class="overview-number">{{ remainingValue.symbol }}{{ remainingValue.value }}</div>
-            <div class="overview-foot"><span>{{ financeCurrency }}</span><span class="down" aria-hidden="true">↗</span></div>
+            <span class="overview-metric">
+              <span class="overview-label">
+                {{ trans.monthlyAverageCost || (isZh ? '月均支出' : 'Monthly Avg') }}
+                <span class="down" aria-hidden="true">↗</span>
+              </span>
+              <span class="overview-number">{{ monthlyAverageCost.symbol }}{{ monthlyAverageCost.value }}</span>
+            </span>
           </button>
         </div>
 
@@ -269,10 +290,11 @@ const rateSource = computed(() => {
 const financeSummary = computed(() => calculateFinanceSummary(servers.value, exchangeRates.value, now.value))
 const formatMoney = cny => formatFinanceAmount(convertCnyAmount(cny, financeCurrency.value, exchangeRates.value), financeCurrency.value)
 const remainingValue = computed(() => formatMoney(financeSummary.value.remainingValueCNY))
+const monthlyAverageCost = computed(() => formatMoney(financeSummary.value.monthlyAverageCostCNY))
 const financeItems = computed(() => [
   { label: trans.value.totalValue, amount: formatMoney(financeSummary.value.totalValueCNY) },
   { label: trans.value.remainingValue, amount: remainingValue.value },
-  { label: trans.value.monthlyAverageCost, amount: formatMoney(financeSummary.value.monthlyAverageCostCNY) }
+  { label: trans.value.monthlyAverageCost, amount: monthlyAverageCost.value }
 ])
 const exchangeRateRows = computed(() => DISPLAY_FINANCE_CURRENCIES.map(code => ({
   code, rate: (exchangeRates.value[code] / exchangeRates.value[financeCurrency.value]).toFixed(6)
@@ -302,8 +324,8 @@ const stats = computed(() => {
   return { online, offline: total - online, total, speedIn, speedOut, rx, tx }
 })
 const offlineCountText = computed(() => {
-  const label = trans.value.overviewOfflineCount || trans.value.offline || (isZh.value ? '离线' : 'Offline')
-  return label.includes('{count}') ? label.replace('{count}', stats.value.offline) : `${label} ${stats.value.offline}`
+  const label = trans.value.offline || (isZh.value ? '离线' : 'Offline')
+  return `${label} ${stats.value.offline}`
 })
 
 const searchInput = ref(null)
@@ -651,16 +673,54 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--primary); 
 .page-message a, .down { color: var(--primary); }
 .positive { color: var(--green); }
 .negative { color: var(--red); }
-.overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(196px, 100%), 1fr)); gap: 16px; }
+.overview { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: clamp(10px, 1vw, 16px); }
 .overview:not(:empty) { margin-bottom: 22px; }
-.overview-item { display: grid; align-content: space-between; gap: 6px; padding: 16px 20px; min-width: 0; text-align: left; }
-.overview-label, .overview-foot { display: flex; align-items: center; gap: 7px; color: var(--secondary); font-size: 13px; }
-.overview-label { font-weight: 550; }
-.overview-label svg { width: 17px; height: 17px; fill: none; stroke: var(--primary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.overview-number { font-size: clamp(19px, 1.7vw, 26px); letter-spacing: -.025em; line-height: 1.4; font-weight: 650; overflow-wrap: anywhere; }
-.overview-number span { font-size: .72em; font-weight: 500; color: var(--secondary); }
-.overview-foot { justify-content: space-between; min-height: 20px; }
-.overview-foot time { font-size: 12px; }
+.overview-item {
+  display: grid;
+  container-type: inline-size;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  min-height: 76px;
+  padding: 11px clamp(8px, 2vw - 12px, 16px);
+  text-align: left;
+}
+.overview-online { grid-template-columns: clamp(50%, 140px, 60%) minmax(0, 1fr); }
+.overview-metric {
+  display: grid;
+  /* 同行卡片等高，标题和数值各占一半，长译文换行时数值仍对齐。 */
+  grid-template-rows: 1fr 1fr;
+  row-gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.overview-metric:first-child { padding-inline-end: clamp(5px, 3cqi, 12px); }
+.overview-metric + .overview-metric {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: clamp(5px, 3cqi, 12px);
+  text-align: right;
+}
+.overview-label {
+  display: flex;
+  align-items: center;
+  gap: clamp(3px, 1.6cqi, 6px);
+  min-height: 17px;
+  color: var(--secondary);
+  font-size: clamp(11px, 4.7cqi, 13px);
+  font-weight: 550;
+  line-height: 1.15;
+}
+.overview-metric + .overview-metric .overview-label { justify-content: flex-end; }
+.overview-label svg { flex: none; width: 1.3em; height: 1.3em; fill: none; stroke: var(--primary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.overview-number {
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(12px, 7.3cqi, 23px);
+  letter-spacing: -.025em;
+  line-height: 1.2;
+  font-weight: 650;
+}
+.overview-counts { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: .25em; color: var(--secondary); }
+.overview-counts span { font-size: .76em; font-weight: 500; }
+.overview-counts small { font-size: clamp(11px, 4.5cqi, 13px); font-weight: 500; letter-spacing: normal; }
 .finance-trigger { transition: border-color .2s; }
 .finance-trigger:hover .overview-number { color: var(--primary); }
 .filter-tools, .filter-switch, .filter-items, .filter-tools button,
@@ -737,7 +797,7 @@ body.light .finance-tools option { background: var(--bg-card-solid, #fff); }
 .glass-dashboard :deep(.live-timeout-dialog .modal-header),
 .glass-dashboard :deep(.live-timeout-icon) { display: none; }
 @media (max-width: 1020px) {
-  .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .overview { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .overview-item:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
 @media (max-width: 639px) {
@@ -745,10 +805,13 @@ body.light .finance-tools option { background: var(--bg-card-solid, #fff); }
   .node-grid { grid-template-columns: 1fr; gap: 12px; }
   .overview { gap: 9px; }
   .overview:not(:empty), .filter-tools { margin-bottom: 16px; }
-  .overview-item { padding: 12px; gap: 4px; }
-  .overview-label, .overview-foot { font-size: 12px; gap: 4px; flex-wrap: wrap; }
-  .overview-number { font-size: clamp(15px, 4.6vw, 19px); }
-  .overview-foot time { font-size: 11px; }
+  .overview-item { grid-template-columns: minmax(0, 1fr); padding: 9px clamp(8px, 2.8vw, 12px); row-gap: 6px; }
+  .overview-metric { grid-template-rows: auto auto; row-gap: 1px; }
+  .overview-metric:first-child { padding-inline-end: 0; }
+  .overview-metric + .overview-metric { border-inline-start: 0; padding-inline-start: 0; text-align: left; }
+  .overview-metric + .overview-metric .overview-label { justify-content: flex-start; }
+  .overview-label { min-height: 15px; font-size: 12px; gap: 4px; }
+  .overview-number { font-size: clamp(15px, 4.4vw, 19px); line-height: 1.3; }
   .filter-tools { gap: 10px; }
   .filter-items { flex-basis: auto; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 3px 0; }
   .filter-items button { flex: none; font-size: 12px; padding: 5px 10px; }
