@@ -51,7 +51,7 @@ Security is stricter by design: the Agent only reports metrics one way, does not
 
 Compared with traditional controller-style monitoring tools, CF-Server-Monitor is designed for low cost, low maintenance, and security-first operation:
 
-- Free hosting: the dashboard, API, database, and realtime push run on Cloudflare and are designed around free-tier limits; the default 60-second reporting interval supports roughly 60 servers, and changing it to 120 seconds can theoretically double that capacity.
+- Free hosting: the dashboard, API, database, and realtime push run on Cloudflare and are designed around free-tier limits; the default 30-second reporting interval supports roughly 30 servers, 60 seconds supports roughly 60, and changing it to 120 seconds can double that capacity again.
 - Safer one-way reporting: no WebSSH, no remote command delivery, and no controller channel; the Agent only reports metrics to the Worker.
 - Practical feature coverage: realtime metrics, history charts, maps, offline notifications, resource alerts, expiration reminders, theme store, multi-language UI, and mobile support are built in.
 - Dynamic Agent config delivery: ping nodes, collect interval, report interval, network interfaces, traffic reset day, upload/download traffic correction, and similar parameters can be changed from the admin panel and picked up by the Agent later; Worker URL, `API_SECRET`, and the auto-update switch require running the install command again.
@@ -684,7 +684,7 @@ npx wrangler d1 create server-monitor-db
 # Start local Worker, default https://localhost:8787
 npm run dev
 
-# Start frontend-only Vite dev server, default http://localhost:5173
+# Start frontend-only Vite dev server, default https://localhost:5180
 npm run dev:frontend
 
 # Build frontend
@@ -777,7 +777,7 @@ Due to the current Cloudflare version issue, you may need to temporarily modify 
 
 ### Is the D1 free quota enough?
 
-The default 60-second reporting interval is designed for roughly 60+ servers. Increasing the interval to 120 seconds reduces writes further. Reads mainly come from frontend visits and history queries; caching, sampling, and login restrictions reduce usage. Always check the current Cloudflare dashboard for actual quota numbers.
+The default 30-second reporting interval is designed for roughly 30 servers. Increasing the interval to 60 or 120 seconds reduces writes further. Reads mainly come from frontend visits and history queries; caching, sampling, and login restrictions reduce usage. Always check the current Cloudflare dashboard for actual quota numbers.
 
 ### Background image does not show
 

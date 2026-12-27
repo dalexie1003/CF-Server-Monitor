@@ -447,9 +447,9 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
   - `500 { "error": "WebSocket error", "code": 500 }`：Worker 转发至 DO 失败
 - 上报成功：服务端发送 ack，不关闭连接。
   ```json
-  { "type": "ack", "ts": 1737638343000, "persisted": true, "nextD1WriteAfterMs": 60000, "nextWssReportAfterMs": 60000 }
+  { "type": "ack", "ts": 1737638343000, "persisted": true, "nextD1WriteAfterMs": 30000, "nextWssReportAfterMs": 30000 }
   ```
-  `persisted` 表示本条消息是否触发 D1 历史写入；`nextD1WriteAfterMs` 是距离下一次允许写入 D1 的最短等待时间。WSS 首条成功指标会立即写入一次 D1，后续按该服务器 `report_interval` 控制写入频率（允许值沿用配置：`30/60/120/180` 秒；异常回退 `60` 秒）。`nextWssReportAfterMs` 是服务端建议的下一次 WSS 上报间隔：有前端实时订阅时使用服务器 `wss_report_interval`；无前端访问时使用 `report_interval`，但最低为 `60` 秒，不区分资源告警缓存是否活跃。缺失或非法的 WSS 间隔回退为 `2` 秒。
+  `persisted` 表示本条消息是否触发 D1 历史写入；`nextD1WriteAfterMs` 是距离下一次允许写入 D1 的最短等待时间。WSS 首条成功指标会立即写入一次 D1，后续按该服务器 `report_interval` 控制写入频率（允许值沿用配置：`30/60/120/180` 秒；默认及异常回退 `30` 秒）。`nextWssReportAfterMs` 是服务端建议的下一次 WSS 上报间隔：有前端实时订阅时使用服务器 `wss_report_interval`；无前端访问时使用 `report_interval`，但最低为 `30` 秒，不区分资源告警缓存是否活跃。缺失或非法的 WSS 间隔回退为 `2` 秒。
   注意 `ua` 只随配置协商帧出现（Agent 首次上报、md5 变化或每 60 秒一次），不是每条 ack 都带。
   新版 WSS Agent 可在握手 URL query 中携带 `config_schema=6` / `config_md5=<md5>`，也兼容握手 Header `X-Agent-Config-Schema: 6` 与 `X-Agent-Config-Md5` 记录当前配置状态；当某次上报消息携带 `config_schema: 6` / `config_md5` 时，ack 会同时返回动态配置协商字段。schema `3` / `4` / `5` Agent 仍会收到各自版本的兼容配置：
   ```json
@@ -1910,7 +1910,7 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
 | `interface`                                   | string             | 指定网卡统计，多个用英文逗号分隔；空值保持自动汇总 |
 | `reset_day`                                   | number             | 流量重置日 `0..31`；`0` 表示不重置 |
 | `collect_interval`                            | number             | 采集间隔枚举：`0` / `1` / `2` / `5` / `10` 秒 |
-| `report_interval`                             | number             | 上报间隔枚举：`30` / `60` / `120` / `180` 秒 |
+| `report_interval`                             | number             | 上报间隔枚举：`30` / `60` / `120` / `180` 秒（默认 `30`） |
 | `ping_mode`                                   | string             | Ping 探测模式：`tcp` / `icmp`，默认 `tcp` |
 | `auto_update`                                 | string `"0"`/`"1"` | 探针自动更新；仅管理端 `list` / 导出返回，公共接口会删除 |
 | `custom_ct` / `custom_cu` / `custom_cm` / `custom_bd` | string | 服务器级测速节点 `host[:port]`；为空时使用站点设置 |
@@ -1990,7 +1990,7 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
   show_tf: 'true' | 'false',
   frontend_ws_timeout_minutes: string, // '0'-'1440'；0 = 不超时
   long_history_points: '60' | '120' | '180' | '240',
-  tg_notify: '0' | '2' ... '30',    // 0 = 关闭；旧值 false 兼容为 0，true 兼容为 5
+  tg_notify: '0' | '1' ... '30',    // 0 = 关闭；旧值 false 兼容为 0，true 兼容为 5
   tg_bot_token: string,
   tg_chat_id: string,
   turnstile_enabled: 'true' | 'false',
