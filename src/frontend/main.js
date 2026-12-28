@@ -1,4 +1,5 @@
 import { createApp } from 'vue'
+import { parseQuery } from 'vue-router'
 import App from './App.vue'
 import router from './router'
 import { ADMIN_ENTRY_URL, isAdminPath } from './router/adminEntryUrl'
@@ -8,9 +9,10 @@ import './styles/glass.css'
 import { STORAGE } from './utils/constants'
 import { applyDefaultLanguage, currentLang, normalizeLanguagePreference, resolveLanguagePreference, translations } from './utils/i18n'
 import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './utils/http'
-import { initConfig, hasConfiguredApiBase, hasMultipleApiBases } from './utils/config'
+import { getApiBases, getAdminRouteIndex, initConfig, hasConfiguredApiBase, hasMultipleApiBases } from './utils/config'
 import { LAST_AGENT_VERSION, LAST_WORKERS_VERSION, VERSION, normalizeLiveSocketTimeoutMinutes } from './utils/api'
 import { resolveDisplayMode } from './utils/displayMode'
+import { isValidSiteConfig } from './utils/siteConfig'
 import { applyGlassThemeOptions, normalizeThemeOptions } from './utils/themeOptions'
 import { applyDefaultTheme } from './composables/useTheme'
 import {
@@ -31,6 +33,8 @@ const getTranslation = () => {
 const trans = () => getTranslation()
 
 const fallbackConfig = () => ({
+  config_unavailable: true,
+  authorization: false,
   turnstile_enabled: false,
   turnstile_login_enabled: false,
   turnstile_site_key: '',
@@ -48,22 +52,23 @@ const fallbackConfig = () => ({
 })
 
 const fallbackMultiSiteConfig = () => ({
-  ...fallbackConfig(), turnstile_api_index: 0, is_public: true, authorization: false, site_title: ''
+  ...fallbackConfig(), turnstile_api_index: 0, is_public: true, site_title: '',
+  site_configs: Array(getApiBases().length).fill(null)
 })
 
-async function fetchConfig() {
+async function fetchConfig(apiIndex = 0) {
   try {
-    let result = await http.get('/api/config', { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
+    let result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
 
     // 超时或 403：清掉可疑的 Turnstile 缓存，不带 header 重试走 bypass 路径
     if (result.error && (result.timeout || result.status === 403)) {
       localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
       localStorage.removeItem(STORAGE.TURNSTILE_VERIFIED)
-      result = await http.get('/api/config', { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
+      result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
     }
 
     const data = result.data
-    if (result.error || !data) return fallbackConfig()
+    if (result.error || !isValidSiteConfig(data)) return fallbackConfig()
 
     const turnstileEnabled = isTurnstileValueEnabled(data.turnstile_enabled)
     const turnstileLoginEnabled = isTurnstileValueEnabled(data.turnstile_login_enabled)
@@ -239,12 +244,18 @@ async function initApp() {
   const isMultipleMode = hasMultipleApiBases()
   const currentHash = window.location.hash || ''
   const isAdmin = isAdminPath() || currentHash.startsWith('#admin') || currentHash.startsWith('#/admin')
+  const queryStart = currentHash.indexOf('?')
+  const adminIndex = isAdmin ? getAdminRouteIndex(queryStart >= 0 ? parseQuery(currentHash.slice(queryStart)) : {}) : 0
 
   // 多站模式公开页面：一次 getAll 获取所有站点配置，检查 Turnstile key 是否可共享。
   let config
-  if (isMultipleMode && !isAdmin) {
+  if (isAdmin && adminIndex < 0) {
+    // 无效的后台深链交给登录页提示，不在挂载路由前访问首站。
+    config = isMultipleMode ? fallbackMultiSiteConfig() : fallbackConfig()
+  } else if (isMultipleMode && !isAdmin) {
     try {
-      const results = await fetchAllTurnstileConfigs()
+      const results = (await fetchAllTurnstileConfigs()).map(result =>
+        isValidSiteConfig(result.data) ? result : { ...result, data: null })
       const enabledTurnstileSites = getTurnstileEnabledSites(results, 'global')
       const first = results.find(r => !r.error && r.data)
       const sharedTurnstileSite = enabledTurnstileSites[0] || null
@@ -286,6 +297,11 @@ async function initApp() {
     } catch (_) {
       config = fallbackMultiSiteConfig()
     }
+  } else if (isMultipleMode && isAdmin) {
+    const selected = await fetchConfig(adminIndex)
+    const sites = Array(getApiBases().length).fill(null)
+    sites[adminIndex] = { ...selected }
+    config = { ...selected, site_configs: sites }
   } else {
     config = await fetchConfig()
   }
@@ -299,7 +315,7 @@ async function initApp() {
   await applyDefaultLanguage(config?.default_language)
 
   // 仅全局模式需要在启动时验证 Turnstile；登录模式在 Admin 页面的登录表单中验证
-  if (config.turnstile_enabled) {
+  if (!isAdmin && config.turnstile_enabled) {
     if (isMultipleMode) {
       if (!config.verified && config.turnstile_site_key) {
         const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index || 0)

@@ -1,5 +1,5 @@
 <template>
-  <button ref="trigger" type="button" class="admin-link-header theme-config-btn" aria-haspopup="dialog"
+  <button v-if="admin" ref="trigger" type="button" class="admin-link-header theme-config-btn" aria-haspopup="dialog"
     :aria-label="trans.themeSettingsTitle" :title="trans.themeSettingsTitle" :aria-expanded="open" @click="showDrawer">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"
       stroke-width="1.8" aria-hidden="true">
@@ -20,7 +20,6 @@
                 </svg>
               </button>
             </div>
-            <p v-if="!admin" class="guest-notice">{{ trans.guestPreferenceHint }}</p>
           </header>
 
           <div class="drawer-body">
@@ -172,24 +171,30 @@
       </div>
     </Transition>
     <p v-if="saved" class="drawer-toast" role="status">{{ trans.themeSavedSuccess }}</p>
+    <p v-if="loginRequired" class="drawer-toast" role="alert">{{ trans.themeConfigLoginRequired }}</p>
   </Teleport>
 </template>
 
 <script setup>
-import { inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { applyDefaultTheme, THEME_MODES, useTheme } from '../composables/useTheme'
 import { STORAGE } from '../utils/constants'
+import { getApiBases } from '../utils/config'
 import { normalizeDashboardView } from '../utils/displayMode'
-import { http } from '../utils/http'
+import { authStorageChange, getAuthVersion, http, notifyAuthChanged } from '../utils/http'
+import { applyAuthChange, applySiteConfig, getSiteConfig, setSiteAuthorization } from '../utils/siteConfig'
 import { currentLang, LANGUAGES, setLanguage, useTranslation } from '../utils/i18n'
 import { ACCENT_PRESETS, applyGlassThemeOptions, DEFAULT_GLASS_THEME_OPTIONS, mergeGlassThemeOptions, resolveGlassThemeOptions } from '../utils/themeOptions'
-import { reloadForTurnstile } from '../utils/turnstile'
+import { fetchTurnstileConfigByIndex, isTurnstileValueEnabled, reloadForTurnstile } from '../utils/turnstile'
 
 const props = defineProps({ apiIndex: { type: Number, default: 0 } })
 const trans = useTranslation()
 const appConfig = inject('appConfig', {})
-const getTargetConfig = () => (Array.isArray(appConfig?.site_configs) && appConfig.site_configs[props.apiIndex])
-  ? appConfig.site_configs[props.apiIndex] : appConfig
+const getTargetConfig = () => {
+  const target = getSiteConfig(appConfig, props.apiIndex)
+  return target?.authorization === true && !target.config_unavailable ? target : null
+}
+const hasAdminSession = () => getTargetConfig() !== null
 const { currentTheme, resolvedTheme, previewTheme, setTheme } = useTheme()
 const ranges = [
   { key: 'main_width', label: 'mainWidthLabel', min: 70, max: 100, step: 1, unit: 'vw' },
@@ -204,17 +209,21 @@ const overviewFields = {
   show_overview_online: 'overviewOnline', show_overview_speed: 'overviewSpeed',
   show_overview_traffic: 'overviewTraffic', show_overview_value: 'overviewValue'
 }
-const currencyKey = 'cfsm_finance_currency_v1'
-const viewKey = () => window.innerWidth < 768 ? 'mobile_default_view' : 'desktop_default_view'
 const trigger = ref(null)
 const panel = ref(null)
 const open = ref(false)
-const admin = ref(false)
+const admin = ref(hasAdminSession())
 const draft = ref({})
 const saving = ref(false)
 const switching = ref(false)
-const error = ref('')
+const saveError = ref('')
 const saved = ref(false)
+const loginRequired = ref(false)
+const error = computed(() => loginRequired.value ? trans.value.themeConfigLoginRequired : saveError.value)
+let unmounted = false
+let verifySequence = 0
+let draftVersion = 0
+let previousOptions
 let previousTheme
 let initialAppearanceMode
 let previousLanguage
@@ -228,44 +237,71 @@ const publish = options => {
 
 watch(draft, options => {
   if (!open.value) return
-  error.value = ''
+  saveError.value = ''
   publish(options)
 }, { deep: true, flush: 'sync' })
 watch(() => draft.value.appearance_mode, mode => {
   if (open.value) previewTheme(mode)
 }, { flush: 'sync' })
+watch(() => props.apiIndex, () => {
+  verifySequence++
+  if (open.value) rollback()
+  saved.value = loginRequired.value = false
+  admin.value = hasAdminSession()
+}, { flush: 'sync' })
 
 const handleEscape = event => {
   if (event.key === 'Escape' && !event.isComposing) cancel()
 }
+const handleStorage = async event => {
+  const targetApiIndex = props.apiIndex
+  const baseUrl = getApiBases()[targetApiIndex]
+  if (!Number.isInteger(targetApiIndex) || !baseUrl) return
+  const change = authStorageChange(event)
+  if (event.key !== null && change?.baseUrl !== baseUrl) return
+  const revoked = event.key === null || change.revoked
+  if (revoked) {
+    setSiteAuthorization(appConfig, targetApiIndex, false)
+    admin.value = false
+    if (open.value) rollback()
+  }
+  const sequence = ++verifySequence
+  const version = getAuthVersion(baseUrl)
+  const isCurrent = () => !unmounted && sequence === verifySequence &&
+    props.apiIndex === targetApiIndex && version === getAuthVersion(baseUrl)
+  const result = await fetchTurnstileConfigByIndex(targetApiIndex, isCurrent, { broadcastAuthSync: false })
+  if (!isCurrent()) return
+  applySiteConfig(appConfig, targetApiIndex, result.error ? null : result.data, result)
+  admin.value = hasAdminSession()
+  if (admin.value) loginRequired.value = false
+  if (!admin.value && open.value) rollback()
+  if (!revoked && !admin.value && result.data?.authorization === false) {
+    notifyAuthChanged(baseUrl, false, version, result.requestSeq)
+  }
+}
 
 const showDrawer = async () => {
   if (open.value || switching.value || saving.value) return
-  admin.value = Boolean(localStorage.getItem(STORAGE.JWT_TOKEN))
+  admin.value = hasAdminSession()
+  const target = getTargetConfig()
+  if (!admin.value || !target) return
+  previousOptions = target.theme_options
   previousTheme = currentTheme.value
   previousLanguage = currentLang.value
   languagePreference = localStorage.getItem(STORAGE.LANGUAGE_PREFERENCE)
-  const target = getTargetConfig()
   const initial = resolveGlassThemeOptions(target.theme_options)
   if (target.theme_options?.desktop_default_view == null) {
     initial.desktop_default_view = normalizeDashboardView(target.display_mode)
   }
-  if (!admin.value) {
-    initial.appearance_mode = previousTheme
-    const key = viewKey()
-    initial[key] = normalizeDashboardView(localStorage.getItem(STORAGE.VIEW_PREFERENCE), initial[key])
-    const currency = localStorage.getItem(currencyKey)
-    if (['CNY', 'USD'].includes(currency)) initial.default_currency = currency
-  } else {
-    const mode = target.theme_options?.appearance_mode
-    if (typeof mode !== 'string' || !['auto', 'dark', 'light'].includes(mode.trim().toLowerCase())) {
-      initial.appearance_mode = target.preferred_theme || 'auto'
-    }
+  const mode = target.theme_options?.appearance_mode
+  if (typeof mode !== 'string' || !['auto', 'dark', 'light'].includes(mode.trim().toLowerCase())) {
+    initial.appearance_mode = target.preferred_theme || 'auto'
   }
   initialAppearanceMode = initial.appearance_mode
   draft.value = initial
-  error.value = ''
+  saveError.value = ''
   saved.value = false
+  loginRequired.value = false
   open.value = true
   document.body.classList.add('theme-config-open')
   window.addEventListener('keydown', handleEscape)
@@ -285,6 +321,8 @@ const trapFocus = event => {
 }
 
 const dismiss = () => {
+  draftVersion++
+  saving.value = false
   open.value = false
   document.body.classList.remove('theme-config-open')
   window.removeEventListener('keydown', handleEscape)
@@ -307,77 +345,118 @@ const changeLanguage = async event => {
 }
 
 const rollback = () => {
+  if (!open.value) return
   dismiss()
   previewTheme(previousTheme)
-  publish(getTargetConfig().theme_options)
+  publish(previousOptions)
   if (!switching.value && localStorage.getItem(STORAGE.LANGUAGE_PREFERENCE) !== languagePreference) restoreLanguage()
 }
 const cancel = () => {
   if (!saving.value && open.value) rollback()
 }
 const reset = () => {
-  draft.value = mergeGlassThemeOptions(getTargetConfig().theme_options, DEFAULT_GLASS_THEME_OPTIONS)
+  const target = getTargetConfig()
+  if (!open.value || !target) return
+  draft.value = mergeGlassThemeOptions(target.theme_options, DEFAULT_GLASS_THEME_OPTIONS)
   if (currentTheme.value !== draft.value.appearance_mode) previewTheme(draft.value.appearance_mode)
 }
 
+const handleUnauthorized = (targetApiIndex, targetBaseUrl, requestAuthVersion) => {
+  if (unmounted || props.apiIndex !== targetApiIndex || getApiBases()[targetApiIndex] !== targetBaseUrl ||
+    requestAuthVersion !== getAuthVersion(targetBaseUrl)) return
+  setSiteAuthorization(appConfig, targetApiIndex, false)
+  admin.value = hasAdminSession()
+  rollback()
+  if (loginRequired.value) return
+  saveError.value = ''
+  saved.value = false
+  loginRequired.value = true
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { loginRequired.value = false }, 3000)
+}
+
+const handleAuthChange = event => {
+  if (applyAuthChange(appConfig, event.detail) !== props.apiIndex) return
+  admin.value = hasAdminSession()
+  if (admin.value) {
+    loginRequired.value = false
+    return
+  }
+  // 同站撤权优先于尚未返回的跨标签页复核，防止旧配置重新授权。
+  const site = getSiteConfig(appConfig, props.apiIndex)
+  if (event.detail.authorized === false && site && !site.config_unavailable) verifySequence++
+  if (open.value) {
+    handleUnauthorized(props.apiIndex, getApiBases()[props.apiIndex], event.detail.authVersion)
+  }
+}
+
 const save = async () => {
-  if (saving.value || switching.value) return
+  if (unmounted || saving.value || switching.value) return
+  const targetApiIndex = props.apiIndex
+  const targetBaseUrl = getApiBases()[targetApiIndex]
+  const target = getTargetConfig()
+  const requestAuthVersion = getAuthVersion(targetBaseUrl)
+  if (!hasAdminSession() || !target || !targetBaseUrl) {
+    handleUnauthorized(targetApiIndex, targetBaseUrl, requestAuthVersion)
+    return
+  }
+  if (!open.value) return
+  const version = draftVersion
+  const sameDraft = () => !unmounted && draftVersion === version && props.apiIndex === targetApiIndex
+  const isCurrent = () => sameDraft() && requestAuthVersion === getAuthVersion(targetBaseUrl)
   saving.value = true
-  error.value = ''
+  saveError.value = ''
   try {
-    const target = getTargetConfig()
     const mergedPayload = mergeGlassThemeOptions(target.theme_options, draft.value)
-    admin.value = Boolean(localStorage.getItem(STORAGE.JWT_TOKEN))
-    if (admin.value) {
-      const result = await http.postByIndex('/api/theme_options', { theme_options: mergedPayload }, props.apiIndex, { autoRedirect: false })
-      if (result.error) {
-        if (result.status === 403 && appConfig?.turnstile_enabled) {
-          if (!reloadForTurnstile()) error.value = [trans.value.verificationFailed, trans.value.refreshToRetry].join(' ')
-          return
-        }
-        if (result.status === 401) admin.value = false
-        error.value = result.status === 401 ? trans.value.themeConfigLoginRequired : trans.value.saveFailed + result.error
+    const result = await http.postByIndex('/api/theme_options', { theme_options: mergedPayload }, targetApiIndex, {
+      autoRedirect: false, isCurrent
+    })
+    // 撤权会回滚并废弃草稿。普通跨标签页复核不应丢弃已被服务端确认的保存。
+    if (!sameDraft()) return
+    const success = !result.error && result.data?.success === true
+    if (!isCurrent() && !(success && hasAdminSession())) return
+    if (result.status === 401 || !hasAdminSession()) {
+      handleUnauthorized(targetApiIndex, targetBaseUrl, requestAuthVersion)
+      return
+    }
+    if (!success) {
+      if (result.status === 403 && isTurnstileValueEnabled(target.turnstile_enabled)) {
+        if (!reloadForTurnstile()) saveError.value = [trans.value.verificationFailed, trans.value.refreshToRetry].join(' ')
         return
       }
-      const savedOptions = mergeGlassThemeOptions(mergedPayload, { ...mergedPayload, ...result.data?.theme_options })
-      target.theme_options = savedOptions
-      if (props.apiIndex === 0) appConfig.theme_options = savedOptions
-      // 先同步管理员明确改动的偏好，避免初始化时短暂切回旧模式。
-      if (savedOptions.appearance_mode !== initialAppearanceMode) {
-        setTheme(savedOptions.appearance_mode)
-      }
-      applyDefaultTheme(savedOptions.appearance_mode)
-      publish(savedOptions)
-    } else {
-      const view = mergedPayload[viewKey()]
-      localStorage.setItem(STORAGE.LANGUAGE_PREFERENCE, currentLang.value)
-      localStorage.setItem(STORAGE.VIEW_PREFERENCE, view)
-      localStorage.setItem(currencyKey, mergedPayload.default_currency)
-      setTheme(mergedPayload.appearance_mode)
-      // 访客仅保留这台设备的四项偏好，恢复站点的壁纸、配色和页脚。
-      publish(target.theme_options)
-      window.dispatchEvent(new CustomEvent('guest-preferences-changed', {
-        detail: {
-          view,
-          currency: mergedPayload.default_currency,
-          theme: mergedPayload.appearance_mode,
-          language: currentLang.value
-        }
-      }))
+      saveError.value = trans.value.saveFailed + (result.error || '')
+      return
     }
-    if (!open.value) return
+    verifySequence++
+    const savedOptions = mergeGlassThemeOptions(mergedPayload, { ...mergedPayload, ...result.data?.theme_options })
+    target.theme_options = savedOptions
+    if (targetApiIndex === 0) appConfig.theme_options = savedOptions
+    // 先同步管理员明确改动的偏好，避免初始化时短暂切回旧模式。
+    if (savedOptions.appearance_mode !== initialAppearanceMode) {
+      setTheme(savedOptions.appearance_mode)
+    }
+    applyDefaultTheme(savedOptions.appearance_mode)
+    publish(savedOptions)
     dismiss()
     saved.value = true
     clearTimeout(toastTimer)
     toastTimer = setTimeout(() => { saved.value = false }, 3000)
   } catch {
-    error.value = trans.value.saveFailedUnknown
+    if (isCurrent()) saveError.value = trans.value.saveFailedUnknown
   } finally {
-    saving.value = false
+    if (!unmounted && draftVersion === version) saving.value = false
   }
 }
 
+onMounted(() => {
+  window.addEventListener('storage', handleStorage)
+  window.addEventListener('cfsm-auth-changed', handleAuthChange)
+})
+
 onBeforeUnmount(() => {
+  unmounted = true
+  window.removeEventListener('storage', handleStorage)
+  window.removeEventListener('cfsm-auth-changed', handleAuthChange)
   if (open.value) rollback()
   clearTimeout(toastTimer)
 })
@@ -413,7 +492,6 @@ header { padding-top: max(16px, env(safe-area-inset-top)); border-bottom: 1px so
 footer { padding-bottom: max(16px, env(safe-area-inset-bottom)); border-top: 1px solid var(--glass-border); }
 h2 { font-size: 18px; font-weight: 650; }
 h3 { font-size: 14px; color: var(--accent-primary); }
-.guest-notice { margin-top: 10px; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 .drawer-body { overflow-y: auto; overscroll-behavior: contain; flex: 1; padding: 0 20px; }
 fieldset { border: 0; min-width: 0; }
 section, .overview-items, .drawer-field { display: grid; gap: 14px; }

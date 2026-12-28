@@ -16,10 +16,12 @@ export function useTurnstile() {
   const turnstileToken = ref('')
   const turnstileVerified = ref(false)
   let widgetId = null
+  let renderGeneration = 0
   let configRequestVersion = 0
 
   const removeTurnstile = (containerSelector) => {
-    if (typeof window !== 'undefined' && window.turnstile && widgetId) {
+    renderGeneration++
+    if (typeof window !== 'undefined' && window.turnstile && widgetId != null) {
       try {
         window.turnstile.remove(widgetId)
       } catch (e) {
@@ -36,19 +38,23 @@ export function useTurnstile() {
   const renderTurnstile = (containerSelector, siteKey, callbacks = {}) => {
     if (typeof window !== 'undefined' && window.turnstile) {
       removeTurnstile(containerSelector)
+      const gen = ++renderGeneration
       widgetId = window.turnstile.render(containerSelector, {
         sitekey: siteKey,
         callback: (token) => {
+          if (gen !== renderGeneration) return
           turnstileToken.value = token
           setTurnstileToken(token)
           callbacks.onSuccess?.(token)
         },
-        errorCallback: () => {
+        'error-callback': () => {
+          if (gen !== renderGeneration) return
           turnstileToken.value = ''
           clearTurnstileToken()
           callbacks.onError?.()
         },
-        expiredCallback: () => {
+        'expired-callback': () => {
+          if (gen !== renderGeneration) return
           turnstileToken.value = ''
           clearTurnstileToken()
           callbacks.onExpired?.()
@@ -59,7 +65,7 @@ export function useTurnstile() {
 
   const resetTurnstile = (containerSelector) => {
     if (typeof window !== 'undefined' && window.turnstile) {
-      window.turnstile.reset(widgetId || containerSelector)
+      window.turnstile.reset(widgetId ?? containerSelector)
     }
   }
 
@@ -80,7 +86,7 @@ export function useTurnstile() {
     return false
   }
 
-  const loadTurnstileConfig = async (selectedApiIndex, _isMultipleMode, loginError) => {
+  const loadTurnstileConfig = async (selectedApiIndex, loginError, configResult) => {
     const version = ++configRequestVersion
     try {
       turnstileEnabled.value = false
@@ -91,7 +97,7 @@ export function useTurnstile() {
       if (loginError) loginError.value = ''
       removeTurnstile('#admin-turnstile-container')
 
-      const result = await fetchTurnstileConfigByIndex(selectedApiIndex)
+      const result = configResult ?? await fetchTurnstileConfigByIndex(selectedApiIndex)
       if (version !== configRequestVersion) return false
       if (!result.error) {
         await applyTurnstileConfig(result.data)
@@ -123,6 +129,7 @@ export function useTurnstile() {
     hasSharedTurnstileVerified,
     loadTurnstileConfig,
     renderTurnstile,
+    removeTurnstile,
     resetTurnstile,
     clearTurnstile
   }

@@ -1,5 +1,5 @@
-import { http } from './http'
-import { getApiBases, getWsBase, hasMultipleApiBases, getTitle } from './config'
+import { getAuthVersion, getJwtToken, http, notifyAuthChanged, updateAuthSession } from './http'
+import { getApiBases, hasMultipleApiBases, getTitle } from './config'
 import { DEFAULT_SITE_TITLE, FRONTEND_WS_TIMEOUT_MINUTES_MAX, LATENCY_WINDOW, STORAGE } from './constants'
 import { ref } from 'vue'
 import { normalizeTimestamp } from './time.js'
@@ -19,6 +19,11 @@ export const normalizeLiveSocketTimeoutMinutes = (value) => {
 
 export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverIds = []) => {
   const { onUpdate, onStatus, onMessage, onTimeout } = handlers
+  const baseUrl = getApiBases()[apiIndex]
+  if (!Number.isInteger(apiIndex) || !baseUrl) {
+    onStatus?.({ connected: false, reason: 'invalid apiIndex' })
+    return { close() {}, reconnect() {}, isConnected: false }
+  }
   const timeoutMinutes = normalizeLiveSocketTimeoutMinutes(handlers.timeoutMinutes)
   const maxConnectionDurationMs = timeoutMinutes * 60 * 1000
   const shouldReplay = handlers.replay !== false
@@ -33,28 +38,6 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   const MAX_REPLAY_DELAY = 120000
   let isConnected = false
   const replayTimers = new Set()
-
-  const getWsBaseByIndex = (index) => {
-    const bases = getApiBases()
-    if (bases.length > 0 && bases[index]) {
-      try {
-        const u = new URL(bases[index])
-        const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:'
-        return `${wsProto}//${u.host}`
-      } catch (_) {
-        return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`
-      }
-    }
-    return getWsBase()
-  }
-
-  const getJwtToken = () => {
-    try {
-      return localStorage.getItem(STORAGE.JWT_TOKEN) || ''
-    } catch (_) {
-      return ''
-    }
-  }
 
   const isSameHostWebSocket = (url) => {
     if (typeof window === 'undefined' || !window.location) return false
@@ -147,9 +130,10 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     if (manualClose || gen !== connectionGeneration) return
     let socket = null
     try {
-      const url = new URL(`${getWsBaseByIndex(apiIndex)}/api/ws`)
+      const url = new URL('/api/ws', baseUrl)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       url.searchParams.set('subscribe', scope)
-      const token = getJwtToken()
+      const token = getJwtToken(baseUrl)
       if (token && !isSameHostWebSocket(url)) {
         url.searchParams.set('token', token)
       }
@@ -292,23 +276,38 @@ export const isServerOnline = (server, now = Date.now()) => {
   return lastUpdated && (now - lastUpdated) < TIME.ONLINE_THRESHOLD_MS
 }
 
-export const fetchServersAll = async () => {
-  const results = await http.getAll('/api/servers')
+export const fetchServersAll = async (options = {}) => {
+  const results = await http.getAll('/api/servers', options)
+  const arrived = []
+  for (const result of results) {
+    if (options.isCurrent && !options.isCurrent()) break
+    collectSiteResult(arrived, result)
+  }
+  return buildServerSnapshot(arrived)
+}
+
+// 授权只在响应到达时通知一次，重建快照不会再次发布旧结论。
+const collectSiteResult = (arrived, result) => {
+  const { data, error, baseUrl, requestAuthVersion, requestSeq } = result
+  if (error || !data) return
+  notifyAuthChanged(baseUrl, data.sysConfig?.authorization, requestAuthVersion, requestSeq)
+  arrived.push(result)
+}
+
+const buildServerSnapshot = results => {
   const multiSite = hasMultipleApiBases()
   const localTitle = getTitle() || DEFAULT_SITE_TITLE
-
   const mergedData = createEmptyMergedData()
   mergedData.sysConfig.site_title = multiSite ? localTitle : DEFAULT_SITE_TITLE
-
   for (const result of results) {
     mergeSiteResult(mergedData, result, multiSite, localTitle)
   }
-
   return mergedData
 }
 
 const createEmptyMergedData = () => ({
   servers: [],
+  siteAuthVersions: new Map(),
   latestReportUpdates: [],
   stats: { total: 0, online: 0, offline: 0, globalNetRx: 0, globalNetTx: 0, globalSpeedIn: 0, globalSpeedOut: 0 },
   regionStats: {},
@@ -326,8 +325,10 @@ const createEmptyMergedData = () => ({
   }
 })
 
-const mergeSiteResult = (mergedData, { data, error, baseUrl }, multiSite, localTitle) => {
-  if (error || !data) return
+const mergeSiteResult = (mergedData, { data, baseUrl, requestAuthVersion }, multiSite, localTitle) => {
+  // 旧会话的授权响应可能含有隐藏节点，公开响应在跨标签页登录后仍可展示。
+  if (data.sysConfig?.authorization === true && requestAuthVersion !== getAuthVersion(baseUrl)) return
+  mergedData.siteAuthVersions.set(baseUrl, data.sysConfig?.authorization === true ? requestAuthVersion : null)
 
   const rawServers = Array.isArray(data.servers)
     ? data.servers
@@ -372,76 +373,82 @@ const mergeSiteResult = (mergedData, { data, error, baseUrl }, multiSite, localT
   }
 }
 
-export const fetchServersAllWithProgress = async (onResult) => {
-  const multiSite = hasMultipleApiBases()
-  const localTitle = getTitle() || DEFAULT_SITE_TITLE
-
-  const mergedData = createEmptyMergedData()
-  mergedData.sysConfig.site_title = multiSite ? localTitle : DEFAULT_SITE_TITLE
-
-  let corsErrorSites = []
+export const fetchServersAllWithProgress = async (onResult, options = {}) => {
+  const arrived = []
+  const corsErrorSites = []
 
   await http.getAllWithProgress('/api/servers', (result) => {
-    mergeSiteResult(mergedData, result, multiSite, localTitle)
+    if (options.isCurrent && !options.isCurrent()) return
+    collectSiteResult(arrived, result)
     if (result.corsError && !corsErrorSites.includes(result.baseUrl)) corsErrorSites.push(result.baseUrl)
-    onResult({ ...mergedData, corsErrorSites })
-  })
+    onResult({ ...buildServerSnapshot(arrived), corsErrorSites: [...corsErrorSites] })
+  }, options)
 
-  return mergedData
+  // 等待其余站点或执行最后一次回调时，先返回的站点可能已退出。
+  return buildServerSnapshot(arrived)
 }
 
-export const fetchServerDetail = async (id, apiIndex = 0) => {
-  const result = await http.getByIndex(`/api/server?id=${id}`, apiIndex)
-  if (result.error) return null
-  return result.data
+export const fetchServerDetail = async (id, apiIndex = 0, options = {}) => {
+  const result = await http.getByIndex(`/api/server?id=${id}`, apiIndex, options)
+  if (result.error || (options.isCurrent && !options.isCurrent())) return null
+  if (result.data?.sysConfig?.authorization === true && result.requestAuthVersion !== getAuthVersion(result.baseUrl)) return null
+  // 先同步替换可展示的详情。页面已隐藏等无法替换的情况仍须通知撤权。
+  try {
+    return options.applyDetail ? options.applyDetail(result.data) : result.data
+  } finally {
+    notifyAuthChanged(result.baseUrl, result.data?.sysConfig?.authorization, result.requestAuthVersion, result.requestSeq)
+  }
 }
 
-export const fetchAllHistory = async (id, hours, apiIndex = 0) => {
-  const result = await http.getByIndex(`/api/history/all?id=${id}&hours=${hours}`, apiIndex, { autoRedirect: false })
+export const fetchAllHistory = async (id, hours, apiIndex = 0, options = {}) => {
+  const result = await http.getByIndex(`/api/history/all?id=${id}&hours=${hours}`, apiIndex, { autoRedirect: false, ...options })
   if (result.error) {
     const error = new Error(result.error)
     error.code = result.code
     error.status = result.status
+    error.authVersion = result.authVersion
     error.message = result.message || result.error
     throw error
   }
   return Array.isArray(result.data) ? result.data : []
 }
 
-export const adminApi = async (data, apiIndex = 0) => {
-  const result = await http.postByIndex('/admin/api', data, apiIndex)
-  return result
-}
+export const adminApi = (data, apiIndex = 0, options = {}) =>
+  http.postByIndex('/admin/api', data, apiIndex, options)
 
-export const login = async (username, password, turnstileToken = '', apiIndex = 0) => {
+export { updateAuthSession }
+
+export const login = async (username, password, turnstileToken = '', apiIndex = 0, isCurrent) => {
+  const baseUrl = getApiBases()[apiIndex]
+  const requestAuthVersion = getAuthVersion(baseUrl)
   if (turnstileToken) {
     localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken)
   }
-  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false })
-  
-  if (!result.error && result.data && result.data.token) {
-    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
+  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false, isCurrent })
+  if (requestAuthVersion !== getAuthVersion(baseUrl) || (isCurrent && !isCurrent())) return { stale: true }
+  if (!result.error && (result.data?.token || result.data?.success === true)) {
+    updateAuthSession(result.data.token, baseUrl, 'login')
   }
   return result
 }
 
-export const logout = () => {
-  localStorage.removeItem(STORAGE.JWT_TOKEN)
+export const logout = baseUrl => updateAuthSession(null, baseUrl)
+
+export const updateConfigVersions = config => {
+  if (config?.version) VERSION.value = config.version
+  LAST_WORKERS_VERSION.value = config?.last_workers_version || ''
+  LAST_AGENT_VERSION.value = config?.last_agent_version || ''
 }
 
-export const fetchConfig = async (apiIndex = 0) => {
-  const result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false })
-  if (result.error) return null
-  if (result.data && result.data.version) {
-    VERSION.value = result.data.version
-  }
-  LAST_WORKERS_VERSION.value = result.data?.last_workers_version || ''
-  LAST_AGENT_VERSION.value = result.data?.last_agent_version || ''
+export const fetchConfig = async (apiIndex = 0, isCurrent) => {
+  const result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false, isCurrent })
+  if (result.error || (isCurrent && !isCurrent())) return null
+  updateConfigVersions(result.data)
   return result.data
 }
 
-export const upgradeDatabase = async (apiIndex = 0) => {
-  const result = await http.postByIndex('/updateDatabase', {}, apiIndex, { autoRedirect: false })
+export const upgradeDatabase = async (apiIndex = 0, options = {}) => {
+  const result = await http.postByIndex('/updateDatabase', {}, apiIndex, { autoRedirect: false, ...options })
   if (result.error) {
     if (result.status === 401) {
       return { success: false, error: 'Unauthorized' }
@@ -451,8 +458,8 @@ export const upgradeDatabase = async (apiIndex = 0) => {
   return result.data
 }
 
-export const clearHistory = async (apiIndex = 0) => {
-  const result = await http.postByIndex('/clearHistory', {}, apiIndex, { autoRedirect: false })
+export const clearHistory = async (apiIndex = 0, options = {}) => {
+  const result = await http.postByIndex('/clearHistory', {}, apiIndex, { autoRedirect: false, ...options })
   if (result.error) {
     if (result.status === 401) {
       return { success: false, error: 'Unauthorized' }

@@ -78,7 +78,11 @@
         </div>
       </div>
 
-      <div class="main-panel">
+      <p v-if="!adminSiteLoading && !siteSettingsLoaded" role="alert">
+        {{ trans.operationFailed }}
+        <button type="button" class="btn" @click="initAdmin()">{{ trans.refresh }}</button>
+      </p>
+      <div class="main-panel" :inert="!canMutateSite" :key="selectedApiIndex">
         <div class="tabs">
           <button
             class="tab-btn"
@@ -95,16 +99,6 @@
             :class="{ active: activeTab === 'database' }"
             @click="activeTab = 'database'"
           >{{ trans.dbManagement }}</button>
-          <button
-            class="tab-btn"
-            :class="{ active: activeTab === 'themeStore' }"
-            @click="activeTab = 'themeStore'"
-          >{{ trans.themeStore }}</button>
-          <button
-            class="tab-btn"
-            :class="{ active: activeTab === 'donation' }"
-            @click="activeTab = 'donation'"
-          >{{ trans.donation }}</button>
         </div>
 
         <ServerTable
@@ -147,7 +141,7 @@
           :active-tab="activeTab"
           :selected-api-base="selectedApiBase"
           :selected-api-index="selectedApiIndex"
-          :passkey-available="passkeyAvailable"
+          :passkey-available="passkeyAvailable && canMutateSite"
           :current-origin="currentOrigin"
           :saving="saving"
           :change-admin-password="changeAdminPassword"
@@ -167,25 +161,9 @@
         <DatabasePanel
           :trans="trans"
           :active-tab="activeTab"
-          :db-loading="dbLoading"
+          :db-loading="dbLoading || !canMutateSite"
           :selected-api-index="selectedApiIndex"
           @open-db-modal="openDbModal"
-        />
-
-        <ThemeStorePanel
-          :trans="trans"
-          :active-tab="activeTab"
-          :selected-api-index="selectedApiIndex"
-          :current-theme-url="settings.theme_url"
-          :settings="settings"
-          @theme-applied="settings.theme_url = $event"
-          @theme-options-applied="handleThemeOptionsApplied"
-          @alert-message="alertMessage = $event"
-        />
-
-        <DonationPanel
-          :trans="trans"
-          :active-tab="activeTab"
         />
       </div>
 
@@ -610,7 +588,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
+import { ref, reactive, toRefs, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
 import { startAuthentication, WebAuthnAbortService } from '@simplewebauthn/browser'
 import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../../components/TerminalHeader.vue'
@@ -620,17 +598,17 @@ import AdminLogin from './components/AdminLogin.vue'
 import ServerTable from './components/ServerTable.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import DatabasePanel from './components/DatabasePanel.vue'
-import ThemeStorePanel from './components/ThemeStorePanel.vue'
-import DonationPanel from './components/DonationPanel.vue'
 import EditServerModal from './components/EditServerModal.vue'
 import BatchEditServersModal from './components/BatchEditServersModal.vue'
 import DeleteServerModal from './components/DeleteServerModal.vue'
 import CopyCommandModal from './components/CopyCommandModal.vue'
 import AutoDiscoveryCommandModal from './components/AutoDiscoveryCommandModal.vue'
-import { adminApi, login, logout as apiLogout, upgradeDatabase, clearHistory, fetchConfig } from '../../utils/api'
-import { http, DEFAULT_REQUEST_TIMEOUT_MS } from '../../utils/http.js'
+import { adminApi, login, logout as apiLogout, updateAuthSession, upgradeDatabase, clearHistory, updateConfigVersions } from '../../utils/api'
+import { http, DEFAULT_REQUEST_TIMEOUT_MS, authStorageChange, getAuthVersion, getLastAuthSeq, notifyAuthChanged } from '../../utils/http.js'
+import { activateSiteTheme, applyAuthChange, applySiteConfig, getSiteConfig, isValidSiteConfig, setSiteAuthorization } from '../../utils/siteConfig'
+import { fetchTurnstileConfigByIndex } from '../../utils/turnstile'
 import { createPasskeyLoginOptions } from '../../utils/passkeyLogin.js'
-import { hasMultipleApiBases, getApiBases } from '../../utils/config.js'
+import { hasMultipleApiBases, getApiBases, getAdminRouteIndex, normalizeAdminApiIndex as normalizeApiIndex } from '../../utils/config.js'
 import { copyTextToClipboard } from '../../utils/clipboard.js'
 import {
   buildAutoDiscoveryInstallCommand,
@@ -651,7 +629,6 @@ const trans = useTranslation()
 const route = useRoute()
 const router = useRouter()
 const appConfig = inject('appConfig', {})
-let startupConfigConsumed = false
 const AGENT_RELEASE_URL = 'https://api.github.com/repos/huilang-me/cfsm-agent/releases/latest'
 const AGENT_RELEASE_FAILURE_TTL = 30 * 1000
 
@@ -932,24 +909,19 @@ const getUsageBarPercent = (used, limit) => {
 
 const isMultipleMode = computed(() => hasMultipleApiBases())
 const apiBases = getApiBases()
-const normalizeApiIndex = (value) => {
-  const index = parseInt(value, 10)
-  if (Number.isNaN(index) || index < 0 || index >= apiBases.length) return 0
-  return index
-}
-const selectedApiIndex = ref(normalizeApiIndex(route.query.apiIndex))
-const selectedApiBase = computed(() => apiBases[selectedApiIndex.value] || apiBases[0])
+const selectedApiIndex = ref(getAdminRouteIndex(route.query))
+const selectedApiBase = computed(() => apiBases[selectedApiIndex.value] || '')
 const currentOrigin = computed(() => window.location.origin)
 const passkeyAvailable = computed(() => {
   try {
-    return window.isSecureContext && !!window.PublicKeyCredential && new URL(selectedApiBase.value, window.location.href).origin === window.location.origin
+    return !!selectedApiBase.value && window.isSecureContext && !!window.PublicKeyCredential && new URL(selectedApiBase.value, window.location.href).origin === window.location.origin
   } catch (_) {
     return false
   }
 })
 
 const syncApiIndexQuery = () => {
-  if (!isMultipleMode.value) return
+  if (!isMultipleMode.value || selectedApiIndex.value < 0) return
   if (String(route.query.apiIndex ?? '') === String(selectedApiIndex.value)) return
   router.replace({
     path: '/admin',
@@ -960,13 +932,34 @@ const syncApiIndexQuery = () => {
   })
 }
 
-const adminApiForSite = (data) => adminApi(data, selectedApiIndex.value)
+let unmounted = false
+let siteSwitchContext = 0
+let adminInitVersion = 0
+let serversRequestSeq = 0
+const captureSite = (apiIndex = selectedApiIndex.value) => {
+  const context = siteSwitchContext
+  return () => !unmounted && context === siteSwitchContext && apiIndex === selectedApiIndex.value && !!apiBases[apiIndex]
+}
+
+const adminApiForSite = async (data, options = {}) => {
+  const apiIndex = selectedApiIndex.value
+  const sameSite = captureSite(apiIndex)
+  const isCurrent = () => sameSite() && (!options.isCurrent || options.isCurrent())
+  if (!isCurrent()) return { stale: true, error: 'Invalid apiIndex' }
+  const version = getAuthVersion(apiBases[apiIndex])
+  const result = await adminApi(data, apiIndex, { autoRedirect: false, ...options, isCurrent })
+  if (!isCurrent() || version !== getAuthVersion(apiBases[apiIndex])) return { stale: true, error: 'Stale request' }
+  return result
+}
 
 const isLoggedIn = ref(false)
 const loginForm = ref({ username: '', password: '' })
 const loginError = ref('')
 const loginLoading = ref(false)
 const adminSiteLoading = ref(false)
+const siteSettingsLoaded = ref(false)
+const canMutateSite = computed(() => isLoggedIn.value && !adminSiteLoading.value &&
+  siteSettingsLoaded.value && selectedApiIndex.value >= 0)
 const activeTab = ref('servers')
 const servers = ref([])
 const selectedServers = ref([])
@@ -976,7 +969,7 @@ const latestAgentVersion = ref('')
 const newServerName = ref('')
 const newServerGroup = ref('')
 
-const settings = ref({
+const createDefaultSettings = () => ({
   site_title: '',
   custom_bg: '',
   custom_bg_mobile: '',
@@ -1032,12 +1025,12 @@ const settings = ref({
   custom_cu_name: '联通',
   custom_cm_name: '移动',
   custom_bd_name: 'BGP',
-  theme_url: '',
   csp_static: '',
   csp_api: '',
   ua: 'cfsm',
   app_password: ''
 })
+const settings = ref(createDefaultSettings())
 const apiSecret = ref('')
 const cacheRefreshing = ref(false)
 const savedAutoDiscovery = ref(false)
@@ -1061,7 +1054,7 @@ const toggleAdminPasswordChange = () => {
   }
 }
 
-const { visibility: passwordVisible, toggle: togglePassword } = usePasswordVisibility([
+const { visibility: passwordVisible, toggle: togglePassword, reset: resetPasswordVisibility } = usePasswordVisibility([
   'login', 'tgBotToken', 'tgChatId', 'notificationWebhookUrl', 'smtpPassword', 'turnstileSecret', 'cloudflareToken', 'jwtSecret', 'ua', 'appPassword', 'password', 'confirmPassword'
 ])
 
@@ -1069,16 +1062,18 @@ const {
   turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey,
   turnstileToken, turnstileVerified,
   hasSharedTurnstileVerified, loadTurnstileConfig: loadTurnstileConfigBase,
-  renderTurnstile, resetTurnstile, clearTurnstile
+  renderTurnstile, removeTurnstile, resetTurnstile, clearTurnstile
 } = useTurnstile()
 
 const loginConfigReady = ref(false)
 let loginConfigRequestVersion = 0
+let loginActionContext = 0
 const passkeyLoginStage = ref('')
 let passkeyLoginContext = 0
 let passkeyPromptActive = false
 const fetchPasskeyLoginOptions = async (apiIndex, includeTurnstile = true) => {
   const result = await http.postByIndex('/admin/api', { action: 'passkey_login_options' }, apiIndex, {
+    isCurrent: captureSite(apiIndex),
     autoRedirect: false, includeAuth: false, includeTurnstile, includeTurnstileVerified: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
   })
   if (result.status === 429) throw new Error('passkeyRateLimited')
@@ -1087,7 +1082,8 @@ const fetchPasskeyLoginOptions = async (apiIndex, includeTurnstile = true) => {
 }
 const preparedPasskeyOptions = createPasskeyLoginOptions(() => fetchPasskeyLoginOptions(selectedApiIndex.value, false))
 const canPreparePasskey = computed(() => loginConfigReady.value && !isLoggedIn.value && passkeyAvailable.value && !turnstileEnabled.value && !turnstileLoginEnabled.value)
-watch(selectedApiIndex, () => { loginConfigReady.value = false }, { flush: 'sync' })
+// 下拉框和路由共用同步失效逻辑，在发出新站点的任何请求前锁住旧表单。
+watch(selectedApiIndex, () => resetAdminContext(), { flush: 'sync' })
 watch(() => [selectedApiIndex.value, isLoggedIn.value, passkeyAvailable.value, loginConfigReady.value, turnstileEnabled.value, turnstileLoginEnabled.value], () => {
   passkeyLoginContext++
   preparedPasskeyOptions.clear()
@@ -1098,6 +1094,13 @@ watch(() => [selectedApiIndex.value, isLoggedIn.value, passkeyAvailable.value, l
   if (canPreparePasskey.value) preparedPasskeyOptions.prepare().catch(() => {})
 }, { flush: 'sync' })
 onScopeDispose(() => {
+  unmounted = true
+  window.removeEventListener('storage', handleAdminStorage)
+  window.removeEventListener('cfsm-auth-changed', handleAdminAuthChange)
+  removeTurnstile('#admin-turnstile-container')
+  siteSwitchContext++
+  loginActionContext++
+  loginConfigRequestVersion++
   passkeyLoginContext++
   preparedPasskeyOptions.clear()
   if (passkeyPromptActive) WebAuthnAbortService.cancelCeremony()
@@ -1106,7 +1109,7 @@ onScopeDispose(() => {
 const showEditModal = ref(false)
 const showBatchEditModal = ref(false)
 const batchEditing = ref(false)
-const editForm = ref({
+const createEditDefaults = () => ({
   id: '',
   name: '',
   server_group: '',
@@ -1140,6 +1143,7 @@ const editForm = ref({
   offline_notify_disabled: false
 })
 
+const editForm = ref(createEditDefaults())
 const createBatchEditDefaults = () => ({
   server_group: '',
   region: '',
@@ -1171,22 +1175,15 @@ const createBatchEditDefaults = () => ({
   offline_notify_disabled: false
 })
 
+const createBatchEditEnabled = form => Object.fromEntries(Object.keys(form).map(field => [field, false]))
 const batchEditForm = ref(createBatchEditDefaults())
-const batchEditEnabled = ref(Object.fromEntries(Object.keys(createBatchEditDefaults()).map(field => [field, false])))
+const batchEditEnabled = ref(createBatchEditEnabled(batchEditForm.value))
 
 const showDeleteModal = ref(false)
-const deleteServerId = ref('')
 
 const copiedServerId = ref(null)
 const copiedNoteServerId = ref(null)
 const copiedSpecKey = ref(null)
-const deleteTargetOs = ref('linux')
-const deleteVersion = ref('go')
-const deleteInstallMode = ref('current-user')
-const deleteGhProxy = ref('')
-const deleteInstance = ref('')
-const deleteAllInstances = ref(false)
-const uninstallCopied = ref(false)
 const saving = ref(false)
 
 
@@ -1208,43 +1205,33 @@ const saveResult = ref(null)
 const settingsPanelRef = ref(null)
 
 const showCopyModal = ref(false)
-const copyServerId = ref('')
-const currentServerName = ref('')
-const targetOs = ref('linux')
-const installMode = ref('current-user')
-const installGhProxy = ref('')
-const installVersion = ref('')
-const installInstance = ref('')
-const pingSource = ref('')
-const collectInterval = ref(0)
-const reportInterval = ref(DEFAULT_REPORT_INTERVAL)
-const wssReportInterval = ref(2)
-const connectionMode = ref('auto')
-const pingMode = ref('tcp')
-const customCt = ref('')
-const customCu = ref('')
-const customCm = ref('')
-const customBd = ref('')
-const node1 = ref('')
-const node2 = ref('')
-const node3 = ref('')
-const node4 = ref('')
-const explicitEmptyNodes = ref({})
-const networkInterface = ref('')
-const resetDay = ref(1)
-const rxCorrection = ref('')
-const txCorrection = ref('')
-const autoUpdate = ref(false)
-const copiedCmd = ref(false)
 const showAutoDiscoveryModal = ref(false)
-const autoDiscoveryTargetOs = ref('linux')
-const autoDiscoveryInstallMode = ref('current-user')
-const autoDiscoveryName = ref('')
-const autoDiscoveryInstance = ref('')
-const autoDiscoveryVersion = ref('')
-const autoDiscoveryAutoUpdate = ref(false)
-const autoDiscoveryGhProxy = ref('')
-const autoDiscoveryCopied = ref(false)
+const createDeleteDefaults = () => ({
+  deleteServerId: '', deleteTargetOs: 'linux', deleteVersion: 'go', deleteInstallMode: 'current-user',
+  deleteGhProxy: '', deleteInstance: '', deleteAllInstances: false, uninstallCopied: false
+})
+const createCommandDefaults = () => ({
+  ...createDeleteDefaults(),
+  copyServerId: '', currentServerName: '', targetOs: 'linux', installMode: 'current-user',
+  installGhProxy: '', installVersion: '', installInstance: '', pingSource: '',
+  collectInterval: 0, reportInterval: DEFAULT_REPORT_INTERVAL, wssReportInterval: 2,
+  connectionMode: 'auto', pingMode: 'tcp', customCt: '', customCu: '', customCm: '', customBd: '',
+  node1: '', node2: '', node3: '', node4: '', explicitEmptyNodes: {}, networkInterface: '',
+  resetDay: 1, rxCorrection: '', txCorrection: '', autoUpdate: false, copiedCmd: false,
+  autoDiscoveryTargetOs: 'linux', autoDiscoveryInstallMode: 'current-user', autoDiscoveryName: '',
+  autoDiscoveryInstance: '', autoDiscoveryVersion: '', autoDiscoveryAutoUpdate: false,
+  autoDiscoveryGhProxy: '', autoDiscoveryCopied: false
+})
+const commandForms = reactive(createCommandDefaults())
+const {
+  deleteServerId, deleteTargetOs, deleteVersion, deleteInstallMode, deleteGhProxy, deleteInstance,
+  deleteAllInstances, uninstallCopied, copyServerId, currentServerName, targetOs, installMode,
+  installGhProxy, installVersion, installInstance, pingSource, collectInterval, reportInterval,
+  wssReportInterval, connectionMode, pingMode, customCt, customCu, customCm, customBd,
+  node1, node2, node3, node4, explicitEmptyNodes, networkInterface, resetDay, rxCorrection, txCorrection,
+  autoUpdate, copiedCmd, autoDiscoveryTargetOs, autoDiscoveryInstallMode, autoDiscoveryName,
+  autoDiscoveryInstance, autoDiscoveryVersion, autoDiscoveryAutoUpdate, autoDiscoveryGhProxy, autoDiscoveryCopied
+} = toRefs(commandForms)
 
 const isWssReportEnabled = computed(() => settings.value.wss_report_enabled === true)
 const getEffectiveConnectionMode = (value) => {
@@ -1283,59 +1270,89 @@ const getPingNodeValidation = (source) => {
 
 const buildPingNodeError = (field) => `${getPingNodeLabel(field)}: ${trans.value.invalidPingNodeFormat}`
 
-const copyServerNote = async (server) => {
-  const note = String(server?.note || '')
-  if (!note.trim()) return
-
+const copyForSite = async (text, indicator, value = true, resetValue = false) => {
+  const sameSite = captureSite()
   try {
-    const copied = await copyTextToClipboard(note)
+    const copied = await copyTextToClipboard(text)
+    if (!sameSite()) return
     if (!copied) {
       alertMessage.value = trans.value.httpsRequired
       return
     }
-    copiedNoteServerId.value = server.id
+    indicator.value = value
     setTimeout(() => {
-      if (copiedNoteServerId.value === server.id) {
-        copiedNoteServerId.value = null
-      }
+      if (sameSite() && indicator.value === value) indicator.value = resetValue
     }, 1500)
   } catch (e) {
-    console.error('[ERROR] Copy note failed:', e)
+    if (sameSite()) console.error('[ERROR] Copy failed:', e)
   }
 }
 
-const copyServerSpec = async ({ key, text } = {}) => {
+const copyServerNote = server => {
+  const note = String(server?.note || '')
+  if (note.trim()) return copyForSite(note, copiedNoteServerId, server.id, null)
+}
+
+const copyServerSpec = ({ key, text } = {}) => {
   const value = String(text || '').trim()
   if (!key || !value || value === '-') return
+  return copyForSite(value, copiedSpecKey, key, null)
+}
 
-  try {
-    const copied = await copyTextToClipboard(value)
-    if (!copied) {
-      alertMessage.value = trans.value.httpsRequired
-      return
-    }
-    copiedSpecKey.value = key
-    setTimeout(() => {
-      if (copiedSpecKey.value === key) {
-        copiedSpecKey.value = null
-      }
-    }, 1500)
-  } catch (e) {
-    console.error('[ERROR] Copy spec failed:', e)
+const checkLoginStatus = (apiIndex = selectedApiIndex.value) =>
+  !!apiBases[apiIndex] && getSiteConfig(appConfig, apiIndex)?.authorization === true
+
+const activateAdminTheme = apiIndex => {
+  const site = getSiteConfig(appConfig, apiIndex)
+  activateSiteTheme(isValidSiteConfig(site) ? site : null)
+}
+
+// 配置请求的 401 会同步重置后台上下文，登录验证也可能紧接着收到 401。
+// 只让仍属于当前站点、当前撤权版本的响应使缓存失效。
+const invalidateUnauthorizedConfig = (apiIndex, result) => {
+  if (result.status !== 401 || unmounted || apiIndex !== selectedApiIndex.value ||
+      result.authVersion !== getAuthVersion(apiBases[apiIndex])) return false
+  applySiteConfig(appConfig, apiIndex, null, { ...result, requestAuthVersion: result.authVersion })
+  activateAdminTheme(apiIndex)
+  return true
+}
+
+const applyAdminSiteConfig = async (apiIndex, result, isCurrent) => {
+  applySiteConfig(appConfig, apiIndex, result.error ? null : result.data, result)
+  if (!isCurrent()) return
+  const authorized = checkLoginStatus(apiIndex)
+  // 先复用本次配置启动登录验证，避免同步的撤权监听器再请求一次。
+  const verification = !authorized && revokeAdminSession(result)
+  if (!verification) activateAdminTheme(apiIndex)
+  if (result.status !== 401) {
+    notifyAuthChanged(apiBases[apiIndex], authorized, result.requestAuthVersion, result.requestSeq)
+  }
+  if (verification) await verification
+  return authorized
+}
+
+const syncSiteConfig = async (apiIndex, isCurrent = captureSite(apiIndex)) => {
+  const baseUrl = apiBases[apiIndex]
+  while (isCurrent()) {
+    const version = getAuthVersion(baseUrl)
+    const result = await fetchTurnstileConfigByIndex(apiIndex, isCurrent)
+    if (invalidateUnauthorizedConfig(apiIndex, result)) return result
+    if (!isCurrent()) return
+    if (version !== getAuthVersion(baseUrl)) continue
+    await applyAdminSiteConfig(apiIndex, result, isCurrent)
+    return result
   }
 }
 
-const completeLogin = async () => {
+const completeLogin = async apiIndex => {
   loginForm.value.password = ''
-  isLoggedIn.value = true
-  syncApiIndexQuery()
   clearTurnstile()
   turnstileVerified.value = hasSharedTurnstileVerified()
-  await Promise.all([loadSettings(), loadServers(), loadLatestAgentVersion()])
+  await initAdmin(apiIndex)
 }
 
 const handleLogin = async () => {
-  if (loginLoading.value) return
+  if (loginLoading.value || selectedApiIndex.value < 0 || unmounted) return
   preparedPasskeyOptions.clear()
   loginError.value = ''
   loginLoading.value = true
@@ -1352,16 +1369,29 @@ const handleLogin = async () => {
     return
   }
 
-  const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, selectedApiIndex.value)
-  if (!result.error) {
-    await completeLogin()
-  } else {
-    loginError.value = result.status === 403 ? 'Please complete the verification' : trans.value.errorInvalidUsername
+  const apiIndex = selectedApiIndex.value
+  const context = ++loginActionContext
+  const sameSite = captureSite(apiIndex)
+  const isCurrent = () => context === loginActionContext && sameSite()
+  try {
+    const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, apiIndex, isCurrent)
+    if (!isCurrent() || result.stale) return
+    if (!result.error && (result.data?.token || result.data?.success === true)) {
+      await completeLogin(apiIndex)
+      return
+    }
     loginForm.value.password = ''
     clearTurnstile()
-    resetTurnstile('#admin-turnstile-container')
+    if (result.status === 403 && (!turnstileSiteKey.value || !loginConfigReady.value)) {
+      await loadTurnstileConfig()
+      if (!isCurrent()) return
+    } else if (turnstileSiteKey.value) {
+      resetTurnstile('#admin-turnstile-container')
+    }
+    loginError.value = result.status === 403 ? 'Please complete the verification' : trans.value.errorInvalidUsername
+  } finally {
+    if (isCurrent()) loginLoading.value = false
   }
-  loginLoading.value = false
 }
 
 const handlePasskeyLogin = async () => {
@@ -1374,6 +1404,11 @@ const handlePasskeyLogin = async () => {
   loginLoading.value = true
   const apiIndex = selectedApiIndex.value
   const context = passkeyLoginContext
+  const requestContext = ++loginActionContext
+  const baseUrl = apiBases[apiIndex]
+  const authVersion = getAuthVersion(baseUrl)
+  const isCurrent = () => context === passkeyLoginContext && requestContext === loginActionContext &&
+    authVersion === getAuthVersion(baseUrl)
   try {
     let prepared = canPreparePasskey.value ? preparedPasskeyOptions.take() : null
     if (!prepared) {
@@ -1386,145 +1421,228 @@ const handlePasskeyLogin = async () => {
         prepared = await fetchPasskeyLoginOptions(apiIndex)
       }
     }
-    if (context !== passkeyLoginContext) return
+    if (!isCurrent()) return
     if (!prepared) throw new Error('options')
     passkeyLoginStage.value = 'browser'
     passkeyPromptActive = true
     const credential = await startAuthentication({ optionsJSON: prepared.options })
-    if (context !== passkeyLoginContext) return
+    if (!isCurrent()) return
     passkeyPromptActive = false
     passkeyLoginStage.value = 'verifying'
     const result = await http.postByIndex('/admin/api', {
       action: 'passkey_login_verify', challengeId: prepared.challengeId, credential
-    }, apiIndex, { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-    if (context !== passkeyLoginContext) return
+    }, apiIndex, { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS, isCurrent })
+    if (!isCurrent()) return
     if (result.error || !result.data?.token) throw new Error(result.error || 'authentication')
-    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
-    await completeLogin()
+    updateAuthSession(result.data.token, baseUrl)
+    await completeLogin(apiIndex)
   } catch (error) {
-    if (context !== passkeyLoginContext) return
+    if (!isCurrent()) return
     loginError.value = error?.message === 'passkeyRateLimited' ? trans.value.passkeyRateLimited : trans.value.passkeyFailed
     clearTurnstile()
     resetTurnstile('#admin-turnstile-container')
   } finally {
-    preparedPasskeyOptions.clear()
-    passkeyPromptActive = false
-    passkeyLoginStage.value = ''
-    loginLoading.value = false
+    if (requestContext === loginActionContext) {
+      preparedPasskeyOptions.clear()
+      passkeyPromptActive = false
+      passkeyLoginStage.value = ''
+      loginLoading.value = false
+    }
   }
 }
 
 const logout = async () => {
-  try {
-    await adminApiForSite({ action: 'logout' })
-  } catch (_) {
-  }
-  apiLogout()
-  isLoggedIn.value = false
-  latestAgentVersion.value = ''
-  clearTurnstile()
-  await loadTurnstileConfig()
+  const apiIndex = selectedApiIndex.value
+  const sameSite = captureSite(apiIndex)
+  if (!sameSite()) return
+  const baseUrl = apiBases[apiIndex]
+  const context = ++loginActionContext
+  const version = getAuthVersion(baseUrl)
+  const isCurrent = () => context === loginActionContext && sameSite()
+  const result = await http.postByIndex('/admin/api', { action: 'logout' }, apiIndex, { autoRedirect: false, isCurrent })
+  if (!isCurrent() || (result.authVersion ?? version) !== getAuthVersion(baseUrl)) return
+  clearAdminSession()
+  apiLogout(baseUrl)
+  notifyAuthChanged(baseUrl, false)
   window.location.href = '/'
 }
 
-const checkLoginStatus = () => {
-  const token = localStorage.getItem(STORAGE.JWT_TOKEN)
-  return !!token || appConfig?.authorization === true
-}
-
-const initAdmin = async () => {
-  const hasCreds = checkLoginStatus()
-  if (hasCreds) {
-    isLoggedIn.value = true
+const initAdmin = async (apiIndex = selectedApiIndex.value) => {
+  const sameSite = captureSite(apiIndex)
+  if (!sameSite()) {
+    if (!unmounted && apiIndex === selectedApiIndex.value) {
+      isLoggedIn.value = false
+      adminSiteLoading.value = false
+      loginError.value = `${trans.value.apiEndpoint} · Invalid apiIndex (0–${apiBases.length - 1})`
+    }
+    return
+  }
+  const sequence = ++adminInitVersion
+  const initialVerification = loginConfigRequestVersion
+  const isCurrent = () => sameSite() && sequence === adminInitVersion
+  adminSiteLoading.value = true
+  siteSettingsLoaded.value = false
+  try {
+    const result = await syncSiteConfig(apiIndex, isCurrent)
+    if (!result || !isCurrent()) return
+    isLoggedIn.value = checkLoginStatus(apiIndex)
+    if (!isLoggedIn.value) {
+      // 提前提交密码触发的 403 复核即使仍在加载，也优先于迟到的初始配置。
+      if (initialVerification !== loginConfigRequestVersion) return
+      await loadTurnstileConfig(result)
+      return
+    }
     syncApiIndexQuery()
     const savedTurnstileToken = localStorage.getItem(STORAGE.TURNSTILE_TOKEN)
     if (savedTurnstileToken) {
       turnstileToken.value = savedTurnstileToken
     }
-    await Promise.all([
-      loadSettings(),
-      loadServers(),
-      loadLatestAgentVersion()
-    ])
-  } else {
-    await loadTurnstileConfig()
+    await Promise.all([loadSettings(isCurrent), loadServers({ isCurrent })])
+    if (isCurrent()) void loadLatestAgentVersion(result.data)
+  } finally {
+    if (isCurrent()) adminSiteLoading.value = false
   }
 }
 
-const loadTurnstileConfig = async () => {
+const loadTurnstileConfig = async (result, options) => {
   const version = ++loginConfigRequestVersion
   const apiIndex = selectedApiIndex.value
+  const sameSite = captureSite(apiIndex)
+  const isCurrent = () => sameSite() && version === loginConfigRequestVersion && !isLoggedIn.value
+  if (!isCurrent()) return
   loginConfigReady.value = false
-  const ready = await loadTurnstileConfigBase(apiIndex, isMultipleMode.value, loginError)
-  if (version !== loginConfigRequestVersion || apiIndex !== selectedApiIndex.value) return
+  const config = result ?? await fetchTurnstileConfigByIndex(apiIndex, isCurrent, options)
+  if (!isCurrent()) return
+  if (!result) invalidateUnauthorizedConfig(apiIndex, config)
+  const ready = await loadTurnstileConfigBase(apiIndex, null, config)
+  if (!isCurrent()) return
   loginConfigReady.value = ready
   if (turnstileSiteKey.value && (turnstileLoginEnabled.value || (turnstileEnabled.value && !turnstileVerified.value))) {
     await nextTick()
+    if (!isCurrent()) return
     renderTurnstile('#admin-turnstile-container', turnstileSiteKey.value)
   }
 }
 
 const handleApiIndexChange = async (newIndex) => {
-  selectedApiIndex.value = newIndex
+  selectedApiIndex.value = normalizeApiIndex(newIndex)
   syncApiIndexQuery()
-  await nextTick()
-  await loadTurnstileConfig()
+  await initAdmin()
 }
 
 const resetAdminContext = () => {
+  siteSwitchContext++
+  serversRequestSeq++
+  loginActionContext++
+  loginConfigRequestVersion++
+  adminSiteLoading.value = selectedApiIndex.value >= 0
+  siteSettingsLoaded.value = false
+  saving.value = batchEditing.value = dbLoading.value = false
+  testNotificationLoading.value = d1UsageLoading.value = cacheRefreshing.value = false
+  dbResult.value = null
+  resetPasswordVisibility()
+  loginConfigReady.value = false
+  loginLoading.value = false
+  loginError.value = ''
+  loginForm.value.password = ''
+  passkeyLoginStage.value = ''
+  turnstileSiteKey.value = ''
+  turnstileEnabled.value = turnstileLoginEnabled.value = turnstileVerified.value = false
+  removeTurnstile('#admin-turnstile-container')
+  clearTurnstile()
+  settings.value = createDefaultSettings()
+  servers.value = []
   selectedServers.value = []
+  stats.value = { total: '-', online: 0, offline: 0, avg_cpu: 0 }
+  groups.value = ['Default']
+  newServerName.value = newServerGroup.value = ''
+  apiSecret.value = latestAgentVersion.value = ''
+  savedAutoDiscovery.value = false
+  editForm.value = createEditDefaults()
+  batchEditForm.value = createBatchEditDefaults()
+  batchEditEnabled.value = createBatchEditEnabled(batchEditForm.value)
+  Object.assign(commandForms, createCommandDefaults())
+  copiedServerId.value = copiedNoteServerId.value = copiedSpecKey.value = null
+  autoUpdatePendingEnable.value = changeAdminPassword.value = false
+  dbOperation.value = ''
+  draggedRow = null
   showEditModal.value = false
+  showBatchEditModal.value = false
+  showAutoDiscoveryModal.value = false
+  showAutoUpdateWarning.value = false
   showDeleteModal.value = false
   showCopyModal.value = false
   showDbModal.value = false
-  validationError.value = null
+  validationError.value = saveResult.value = alertMessage.value = d1UsageResult.value = null
 }
 
-const switchAdminSite = async () => {
+const clearAdminSession = () => {
+  setSiteAuthorization(appConfig, selectedApiIndex.value, false)
   resetAdminContext()
-  adminSiteLoading.value = true
-  try {
-    await Promise.all([
-      loadSettings(),
-      loadServers(),
-      loadLatestAgentVersion()
-    ])
-  } finally {
-    adminSiteLoading.value = false
+  activateAdminTheme(selectedApiIndex.value)
+  isLoggedIn.value = false
+  adminSiteLoading.value = false
+}
+
+const revokeAdminSession = (configResult, options) => {
+  if (unmounted || selectedApiIndex.value < 0 || !isLoggedIn.value) return
+  clearAdminSession()
+  return loadTurnstileConfig(configResult, options)
+}
+
+const handleAdminStorage = event => {
+  const change = authStorageChange(event)
+  if (event.key === null || (change?.revoked && change.baseUrl === selectedApiBase.value)) {
+    revokeAdminSession(undefined, { broadcastAuthSync: false })
   }
 }
+
+const handleAdminAuthChange = event => {
+  if (event.detail?.authorized !== false) return
+  if (applyAuthChange(appConfig, event.detail) === selectedApiIndex.value && !checkLoginStatus()) revokeAdminSession()
+}
+
+const switchAdminSite = () => initAdmin(selectedApiIndex.value)
 
 const handleAdminApiIndexChange = async () => {
   syncApiIndexQuery()
   await switchAdminSite()
 }
 
-const getStartupConfigForCurrentSite = () => {
-  if (startupConfigConsumed) return null
-  if (selectedApiIndex.value !== 0) return null
-  if (!appConfig || typeof appConfig !== 'object' || Object.keys(appConfig).length === 0) return null
-  startupConfigConsumed = true
-  return appConfig
-}
-
-const loadLatestAgentVersion = async () => {
-  try {
-    const startupConfig = getStartupConfigForCurrentSite()
-    const config = startupConfig || await fetchConfig(selectedApiIndex.value)
-    const configVersion = normalizeVersion(config?.last_agent_version)
-    latestAgentVersion.value = configVersion || await fetchLatestAgentReleaseVersion()
-  } catch (e) {
-    console.error('[ERROR] Load latest agent version failed:', e)
-    latestAgentVersion.value = await fetchLatestAgentReleaseVersion()
+const loadLatestAgentVersion = async startupConfig => {
+  const apiIndex = selectedApiIndex.value
+  const sameSite = captureSite(apiIndex)
+  if (!sameSite()) return
+  const baseUrl = apiBases[apiIndex]
+  const authVersion = getAuthVersion(baseUrl)
+  let requestSeq = startupConfig ? getLastAuthSeq(baseUrl) : null
+  const isCurrent = () => sameSite() && authVersion === getAuthVersion(baseUrl) &&
+    (requestSeq == null || requestSeq >= getLastAuthSeq(baseUrl))
+  let config = startupConfig
+  if (!config) {
+    const result = await fetchTurnstileConfigByIndex(apiIndex, isCurrent)
+    requestSeq = result.requestSeq
+    if (!isCurrent()) return
+    // 手动刷新遇到临时错误时保留会话，401 已由 HTTP 层撤权。
+    if (!result.error && isValidSiteConfig(result.data)) {
+      config = result.data
+      updateConfigVersions(config)
+      const authorized = await applyAdminSiteConfig(apiIndex, result, isCurrent)
+      if (!authorized || !isCurrent()) return
+    }
   }
+  const version = normalizeVersion(config?.last_agent_version) || await fetchLatestAgentReleaseVersion()
+  if (isCurrent()) latestAgentVersion.value = version
 }
 
-const loadSettings = async () => {
+const loadSettings = async (isCurrent = captureSite()) => {
   try {
-    const result = await adminApiForSite({ action: 'get_settings' })
-    if (!result.error) {
+    const result = await adminApiForSite({ action: 'get_settings' }, { isCurrent })
+    if (!isCurrent() || result.stale) return
+    if (!result.error && result.data?.success !== false && result.data?.settings &&
+      typeof result.data.settings === 'object' && !Array.isArray(result.data.settings)) {
       const data = result.data
-      const settingsData = data.settings || {}
+      const settingsData = data.settings
       settings.value = {
         site_title: settingsData.site_title || '',
         custom_bg: settingsData.custom_bg || '',
@@ -1583,7 +1701,6 @@ const loadSettings = async () => {
         custom_cm_name: settingsData.custom_cm_name || '移动',
         custom_bd_name: settingsData.custom_bd_name || 'BGP',
         node_1_name: settingsData.node_1_name || 'Node 1', node_2_name: settingsData.node_2_name || 'Node 2', node_3_name: settingsData.node_3_name || 'Node 3', node_4_name: settingsData.node_4_name || 'Node 4',
-        theme_url: settingsData.theme_url || '',
         csp_static: settingsData.csp_static || '',
         csp_api: settingsData.csp_api || '',
         ua: settingsData.ua || 'cfsm',
@@ -1594,15 +1711,11 @@ const loadSettings = async () => {
       apiSecret.value = data.api_secret || ''
       // 只有已保存到服务端的自动发现开关才提供复制安装命令，避免复制出当前并未生效的命令
       savedAutoDiscovery.value = settings.value.auto_discovery
+      siteSettingsLoaded.value = true
     }
   } catch (e) {
     console.error('[ERROR] Load settings failed:', e)
   }
-}
-
-const handleThemeOptionsApplied = (themeOptions) => {
-  settings.value.theme_options = formatThemeOptions(themeOptions)
-  applyMikusThemeOptions(themeOptions)
 }
 
 watch(
@@ -1615,7 +1728,8 @@ watch(
 )
 
 const saveSettings = async () => {
-  if (saving.value) return
+  if (!canMutateSite.value || saving.value) return
+  const sameSite = captureSite()
 
   validationError.value = null
 
@@ -1799,6 +1913,7 @@ const saveSettings = async () => {
 
   try {
     const result = await adminApiForSite(data)
+    if (!sameSite() || result.stale) return
     if (!result.error) {
       saveResult.value = { success: true }
       applyMikusThemeOptions(themeOptionsResult.value)
@@ -1810,19 +1925,23 @@ const saveSettings = async () => {
       saveResult.value = { success: false, error: getMessage(result.error) || 'fail' }
     }
   } catch (e) {
-    saveResult.value = { success: false, error: e.message }
+    if (sameSite()) saveResult.value = { success: false, error: e.message }
   } finally {
-    saving.value = false
+    if (sameSite()) saving.value = false
   }
 }
 
 
 const loadServers = async (options = {}) => {
+  const sameSite = options.isCurrent ?? captureSite()
+  const seq = ++serversRequestSeq
+  const isCurrent = () => sameSite() && seq === serversRequestSeq
   try {
-    const result = await adminApiForSite(options.refresh ? { action: 'list', refresh: true } : { action: 'list' })
-    if (!result.error) {
+    const result = await adminApiForSite(options.refresh ? { action: 'list', refresh: true } : { action: 'list' }, { isCurrent })
+    if (!isCurrent() || result.stale || result.error || result.data?.success === false) return false
+    if (Array.isArray(result.data?.servers)) {
       const data = result.data
-      servers.value = data.servers || []
+      servers.value = data.servers
       stats.value = data.stats || { total: servers.value.length, online: 0, offline: servers.value.length, avg_cpu: 0 }
 
       // ?edit=<serverId> 深链：列表加载完成后直接打开对应编辑弹窗，并移除参数避免重复弹出
@@ -1838,27 +1957,28 @@ const loadServers = async (options = {}) => {
 
       const serverGroups = [...new Set(servers.value.map(s => s.server_group || trans.value.default))]
       groups.value = serverGroups
+      return true
     }
-    return result
+    return false
   } catch (e) {
-    console.error('[ERROR] Load servers failed:', e)
-    return { error: e.message }
+    if (isCurrent()) console.error('[ERROR] Load servers failed:', e)
+    return false
   }
 }
 
 // 清除 Workers 端服务器列表缓存并就地重新拉取（list 带 refresh 时服务端先清缓存再读 D1）
 const refreshServersCache = async () => {
-  if (cacheRefreshing.value) return
+  if (!canMutateSite.value || cacheRefreshing.value) return
+  const sameSite = captureSite()
   cacheRefreshing.value = true
   try {
-    const result = await loadServers({ refresh: true })
-    if (result?.error) {
-      alertMessage.value = getMessage(result.error) || result.error || trans.value.operationFailed
-      return
-    }
-    alertMessage.value = trans.value.cacheCleared
+    const refresh = loadServers({ refresh: true })
+    const seq = serversRequestSeq
+    const ok = await refresh
+    if (!sameSite() || seq !== serversRequestSeq) return
+    alertMessage.value = ok ? trans.value.cacheCleared : trans.value.operationFailed
   } finally {
-    cacheRefreshing.value = false
+    if (sameSite()) cacheRefreshing.value = false
   }
 }
 
@@ -1870,6 +1990,7 @@ const refreshServers = async () => {
 }
 
 const addServer = async () => {
+  if (!canMutateSite.value) return
   const name = newServerName.value.trim()
   if (!name) {
     validationError.value = trans.value.enterServerName
@@ -1878,6 +1999,7 @@ const addServer = async () => {
 
   try {
     const result = await adminApiForSite({ action: 'add', name, server_group: newServerGroup.value })
+    if (result.stale) return
     if (!result.error) {
       saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverAdded }
       newServerName.value = ''
@@ -2012,32 +2134,9 @@ const closeAutoDiscoveryModal = () => {
   showAutoDiscoveryModal.value = false
 }
 
-const copyAutoDiscoveryCmd = async () => {
-  const copied = await copyTextToClipboard(getAutoDiscoveryInstallCommand())
-  if (!copied) {
-    alertMessage.value = trans.value.httpsRequired
-    return
-  }
-
-  autoDiscoveryCopied.value = true
-  setTimeout(() => {
-    autoDiscoveryCopied.value = false
-  }, 1500)
-}
-
-const copyCustomCmd = async () => {
-  const cmd = getCustomInstallCommand()
-  const copied = await copyTextToClipboard(cmd)
-  if (!copied) {
-    alertMessage.value = trans.value.httpsRequired
-    return
-  }
-
-  copiedCmd.value = true
-  setTimeout(() => {
-    copiedCmd.value = false
-  }, 1500)
-}
+const copyAutoDiscoveryCmd = () => copyForSite(getAutoDiscoveryInstallCommand(), autoDiscoveryCopied)
+const copyCustomCmd = () => copyForSite(getCustomInstallCommand(), copiedCmd)
+const copyUninstallCmd = () => copyForSite(getUninstallCommand(), uninstallCopied)
 
 const closeCopyModal = () => {
   showCopyModal.value = false
@@ -2049,20 +2148,6 @@ const openEditModalFromCopy = () => {
     showCopyModal.value = false
     openEditModal(server)
   }
-}
-
-const copyUninstallCmd = async () => {
-  const cmd = getUninstallCommand()
-  const copied = await copyTextToClipboard(cmd)
-  if (!copied) {
-    alertMessage.value = trans.value.httpsRequired
-    return
-  }
-
-  uninstallCopied.value = true
-  setTimeout(() => {
-    uninstallCopied.value = false
-  }, 1500)
 }
 
 // 逐台月流量告警阈值：空/未设置 → null（跟随全局）；否则夹取 0..100 整数（0 = 该服务器显式关闭）
@@ -2202,6 +2287,7 @@ const buildEditPayloadFromForm = (form) => {
 }
 
 const saveEdit = async () => {
+  if (!canMutateSite.value) return
   validationError.value = null
 
   const pingNodeValidation = getPingNodeValidation(editForm.value)
@@ -2262,6 +2348,7 @@ const saveEdit = async () => {
 
   try {
     const result = await adminApiForSite(data)
+    if (result.stale) return
     if (!result.error) {
       saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverEdited }
       cancelAutoUpdateWarning()
@@ -2276,16 +2363,10 @@ const saveEdit = async () => {
 }
 
 const openDeleteModal = (id) => {
+  Object.assign(commandForms, createDeleteDefaults())
   deleteServerId.value = id
   const server = servers.value.find(s => s.id === id)
   currentServerName.value = server?.name || ''
-  deleteTargetOs.value = 'linux'
-  deleteVersion.value = 'go'
-  deleteInstallMode.value = 'current-user'
-  deleteGhProxy.value = ''
-  deleteInstance.value = ''
-  deleteAllInstances.value = false
-  uninstallCopied.value = false
   showDeleteModal.value = true
 }
 
@@ -2294,8 +2375,10 @@ const closeDeleteModal = () => {
 }
 
 const confirmDelete = async () => {
+  if (!canMutateSite.value) return
   try {
     const result = await adminApiForSite({ action: 'delete', id: deleteServerId.value })
+    if (result.stale) return
     if (!result.error) {
       saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverDeleted }
       showDeleteModal.value = false
@@ -2309,6 +2392,7 @@ const confirmDelete = async () => {
 }
 
 const batchDelete = async () => {
+  if (!canMutateSite.value) return
   if (selectedServers.value.length === 0) {
     alertMessage.value = trans.value.selectServers
     return
@@ -2317,6 +2401,7 @@ const batchDelete = async () => {
 
   try {
     const result = await adminApiForSite({ action: 'batch_delete', ids: selectedServers.value })
+    if (result.stale) return
     if (!result.error) {
       saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serversDeleted }
       selectedServers.value = []
@@ -2352,7 +2437,7 @@ const openBatchEditModal = () => {
   batchEditForm.value = Object.fromEntries(
     Object.keys(defaults).map(field => [field, getCommonBatchValue(forms, field, defaults[field])])
   )
-  batchEditEnabled.value = Object.fromEntries(Object.keys(defaults).map(field => [field, false]))
+  batchEditEnabled.value = createBatchEditEnabled(defaults)
   showBatchEditModal.value = true
 }
 
@@ -2362,7 +2447,8 @@ const closeBatchEditModal = () => {
 }
 
 const saveBatchEdit = async () => {
-  if (batchEditing.value) return
+  if (!canMutateSite.value || batchEditing.value) return
+  const sameSite = captureSite()
 
   const enabledFields = Object.keys(batchEditEnabled.value).filter(field => batchEditEnabled.value[field])
   if (enabledFields.length === 0) {
@@ -2397,6 +2483,7 @@ const saveBatchEdit = async () => {
         return
       }
       const result = await adminApiForSite(built.payload)
+      if (!sameSite() || result.stale) return
       if (result.error) {
         saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
         return
@@ -2412,9 +2499,9 @@ const saveBatchEdit = async () => {
     showBatchEditModal.value = false
     await loadServers()
   } catch (e) {
-    saveResult.value = { success: false, error: e.message }
+    if (sameSite()) saveResult.value = { success: false, error: e.message }
   } finally {
-    batchEditing.value = false
+    if (sameSite()) batchEditing.value = false
   }
 }
 
@@ -2451,20 +2538,17 @@ const handleDragStart = (e, serverId = null) => {
 }
 
 const handleDrop = async (e, targetId) => {
+  if (!canMutateSite.value) return
   e?.preventDefault?.()
+  const currentDragged = draggedRow
+  draggedRow = null
   targetId = String(targetId || '')
-  if (!draggedRow || draggedRow === targetId) {
-    draggedRow = null
-    return
-  }
+  if (!currentDragged || currentDragged === targetId) return
 
   const rows = Array.from(document.querySelectorAll('#tab-servers .table-wrapper .terminal-table tbody > .server-row[data-server-id]'))
-  const draggedIndex = rows.findIndex(r => r.dataset.serverId === draggedRow)
+  const draggedIndex = rows.findIndex(r => r.dataset.serverId === currentDragged)
   const targetIndex = rows.findIndex(r => r.dataset.serverId === targetId)
-  if (draggedIndex < 0 || targetIndex < 0) {
-    draggedRow = null
-    return
-  }
+  if (draggedIndex < 0 || targetIndex < 0) return
 
   const orders = rows.map(r => r.dataset.serverId)
   const [dragged] = orders.splice(draggedIndex, 1)
@@ -2472,17 +2556,17 @@ const handleDrop = async (e, targetId) => {
 
   try {
     const result = await adminApiForSite({ action: 'save_order', orders })
-    if (!result.error) {
+    if (!result.stale && !result.error) {
       loadServers()
     }
   } catch (e) {
     console.error('[ERROR] Save order failed:', e)
   }
-
-  draggedRow = null
 }
 
 const uploadImageSetting = (e, field) => {
+  if (!canMutateSite.value) return
+  const sameSite = captureSite()
   const file = e.target.files[0]
   if (!file) return
   if (file.size > 800 * 1024) {
@@ -2491,7 +2575,7 @@ const uploadImageSetting = (e, field) => {
   }
   const reader = new FileReader()
   reader.onload = function(event) {
-    settings.value[field] = event.target.result
+    if (sameSite() && canMutateSite.value) settings.value[field] = event.target.result
   }
   reader.readAsDataURL(file)
 }
@@ -2503,32 +2587,38 @@ const uploadBgMobile = (e) => uploadImageSetting(e, 'custom_bg_mobile')
 const uploadFavicon = (e) => uploadImageSetting(e, 'favicon')
 
 const handleUpgradeDatabase = async () => {
+  if (!canMutateSite.value) return
+  const sameSite = captureSite()
   dbOperation.value = 'upgrade'
   dbLoading.value = true
   dbResult.value = null
 
   try {
-    const result = await upgradeDatabase(selectedApiIndex.value)
+    const result = await upgradeDatabase(selectedApiIndex.value, { isCurrent: sameSite })
+    if (!sameSite()) return
     dbResult.value = result
   } catch (e) {
-    dbResult.value = { success: false, error: e.message }
+    if (sameSite()) dbResult.value = { success: false, error: e.message }
   } finally {
-    dbLoading.value = false
+    if (sameSite()) dbLoading.value = false
   }
 }
 
 const handleClearHistory = async () => {
+  if (!canMutateSite.value) return
+  const sameSite = captureSite()
   dbOperation.value = 'clearHistory'
   dbLoading.value = true
   dbResult.value = null
 
   try {
-    const result = await clearHistory(selectedApiIndex.value)
+    const result = await clearHistory(selectedApiIndex.value, { isCurrent: sameSite })
+    if (!sameSite()) return
     dbResult.value = result
   } catch (e) {
-    dbResult.value = { success: false, error: e.message }
+    if (sameSite()) dbResult.value = { success: false, error: e.message }
   } finally {
-    dbLoading.value = false
+    if (sameSite()) dbLoading.value = false
   }
 }
 
@@ -2545,7 +2635,8 @@ const closeDbModal = () => {
 }
 
 const queryD1Usage = async () => {
-  if (d1UsageLoading.value) return
+  if (!canMutateSite.value || d1UsageLoading.value) return
+  const sameSite = captureSite()
   d1UsageLoading.value = true
   d1UsageResult.value = null
   alertMessage.value = null
@@ -2556,20 +2647,22 @@ const queryD1Usage = async () => {
       cloudflare_account_id: settings.value.cloudflare_account_id,
       cloudflare_token: settings.value.cloudflare_token
     })
+    if (!sameSite() || result.stale) return
     if (!result.error) {
       d1UsageResult.value = result.data
     } else {
       alertMessage.value = getMessage(result.error) || result.error || trans.value.operationFailed
     }
   } catch (e) {
-    alertMessage.value = getMessage(e.message) || e.message || trans.value.operationFailed
+    if (sameSite()) alertMessage.value = getMessage(e.message) || e.message || trans.value.operationFailed
   } finally {
-    d1UsageLoading.value = false
+    if (sameSite()) d1UsageLoading.value = false
   }
 }
 
 const sendTestNotification = async () => {
-  if (testNotificationLoading.value) return
+  if (!canMutateSite.value || testNotificationLoading.value) return
+  const sameSite = captureSite()
   if (settingsPanelRef.value && !settingsPanelRef.value.validateSmtpFields()) {
     return
   }
@@ -2590,20 +2683,22 @@ const sendTestNotification = async () => {
       notification_language: normalizeNotificationLanguageSetting(settings.value.notification_language),
       expire_notification_time: normalizeExpireNotificationTimeSetting(settings.value.expire_notification_time)
     })
+    if (!sameSite() || result.stale) return
     if (!result.error) {
       alertMessage.value = getMessage(result.data.message) || trans.value.testNotificationSent
     } else {
       alertMessage.value = getMessage(result.error) || trans.value.testNotificationFailed
     }
   } catch (e) {
-    alertMessage.value = trans.value.testNotificationFailed + ': ' + e.message
+    if (sameSite()) alertMessage.value = trans.value.testNotificationFailed + ': ' + e.message
   } finally {
-    testNotificationLoading.value = false
+    if (sameSite()) testNotificationLoading.value = false
   }
 }
 
-watch(() => route.query.apiIndex, async (value) => {
-  const nextIndex = normalizeApiIndex(value)
+watch(() => route.query.apiIndex, async () => {
+  if (route.name && route.name !== 'Admin') return
+  const nextIndex = getAdminRouteIndex(route.query)
   if (nextIndex === selectedApiIndex.value) return
 
   selectedApiIndex.value = nextIndex
@@ -2611,11 +2706,13 @@ watch(() => route.query.apiIndex, async (value) => {
   if (isLoggedIn.value) {
     await switchAdminSite()
   } else {
-    await loadTurnstileConfig()
+    await initAdmin()
   }
-})
+}, { flush: 'sync' })
 
 onMounted(() => {
+  window.addEventListener('storage', handleAdminStorage)
+  window.addEventListener('cfsm-auth-changed', handleAdminAuthChange)
   initAdmin()
 })
 </script>

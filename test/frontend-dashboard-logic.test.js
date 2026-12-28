@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { getEventListeners } from 'node:events'
+import { existsSync, readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createServer } from 'vite'
@@ -30,7 +31,15 @@ let vite, dashboard, setLanguage
 before(async () => {
   vite = await createServer({
     configFile: false,
-    plugins: [vue()],
+    plugins: [vue(), {
+      name: 'test-startup-config',
+      transform(code, id) {
+        if (!id.endsWith('/src/frontend/main.js')) return
+        // 运行真实启动流程到挂载边界，避免在 Node 中创建浏览器历史记录和 DOM。
+        return code.replace("import router from './router'", '')
+          .replace(/  const app = createApp\(App\)[^]*$/, '  return config\n}\nexport { initApp }')
+      }
+    }],
     logLevel: 'error',
     optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, watch: null, ws: false }
@@ -422,12 +431,17 @@ test('remaining value uses billing cycle and the active, original, CNY and USD r
 // 挂载组件的实际 setup 和生命周期，无需浏览器或网络。
 const bases = ['https://a.example', 'https://b.example']
 function frontendFixture(t, config, respond) {
-  const apps = [], requests = [], sockets = []
+  const apps = new Map(), requests = [], sockets = []
+  const route = reactive({ params: { id: 'node' }, query: { apiIndex: '1' } })
+  const router = {
+    replace: t.mock.fn(location => Object.assign(route, location)),
+    push: t.mock.fn()
+  }
   const session = new Map()
   const globals = ['window', 'document', 'requestAnimationFrame', 'fetch', 'WebSocket', 'sessionStorage']
   const descriptors = globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
   t.after(() => {
-    for (const app of apps.reverse()) app.unmount()
+    for (const state of [...apps.keys()].reverse()) unmount(state)
     for (const [key, descriptor] of descriptors) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)
       else delete globalThis[key]
@@ -440,43 +454,59 @@ function frontendFixture(t, config, respond) {
     addEventListener: (type, fn) => { if (fn) events.addEventListener(type, fn) },
     removeEventListener: (type, fn) => { if (fn) events.removeEventListener(type, fn) },
     dispatchEvent: event => events.dispatchEvent(event),
-    location: { ...window.location, reload }, innerWidth: 1200, __APP_API_BASES__: bases,
+    location: { ...window.location, reload, assign: t.mock.fn() }, innerWidth: 1200, __APP_API_BASES__: bases,
     setTimeout, clearTimeout, getComputedStyle: () => ({ getPropertyValue: () => '' })
   }
   globalThis.document = Object.assign(new EventTarget(), {
-    hidden: false, body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }
+    hidden: false, querySelector: () => null,
+    body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }
   })
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: key => session.get(key) ?? null, setItem: (key, value) => session.set(key, value)
   } })
   globalThis.requestAnimationFrame = callback => callback()
   globalThis.fetch = async (url, options) => {
-    requests.push({ url, method: options.method, body: options.body && JSON.parse(options.body) })
-    return respond(url, requests.length)
+    const { method, headers, credentials, signal } = options
+    const request = { url, method, headers, credentials, signal, body: options.body && JSON.parse(options.body) }
+    requests.push(request)
+    return respond(url, requests.length, request)
   }
   globalThis.WebSocket = class extends EventTarget {
     constructor(url) { super(); this.url = url; sockets.push(this) }
     send(payload) { this.subscription = JSON.parse(payload) }
     close() { this.closed = true }
   }
-  const { createApp } = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
-  const mount = async (path, props) => {
+  const { createApp } = createRenderer({
+    createComment: () => ({}), insert() {}, remove() {}, parentNode: () => ({}), nextSibling: () => null
+  })
+  const mount = async (path, props = {}, appConfig = config) => {
     const { default: component } = await vite.ssrLoadModule('/src/frontend/' + path + '.vue')
-    const app = createApp({ ...component, render: () => null }, props)
+    const subject = { ...component, render: () => null }
+    const attributes = reactive({ ...props })
+    const app = createApp({ render: () => h(subject, { ...attributes }) })
     app.provide(ssrContextKey, {})
-    app.provide(routeLocationKey, { params: { id: 'node' }, query: { apiIndex: '1' } })
-    app.provide(routerKey, {})
-    app.provide('appConfig', config)
-    const state = app.mount({}).$.setupState
-    apps.push(app)
+    app.provide(routeLocationKey, route)
+    app.provide(routerKey, router)
+    app.provide('appConfig', appConfig)
+    const { setupState: state, provides } = app.mount({}).$.subTree.component
+    apps.set(state, { app, attributes, provides })
     await nextTurn()
     return state
+  }
+  const setProps = async (state, props) => {
+    Object.assign(apps.get(state).attributes, props)
+    await nextTurn()
+  }
+  const unmount = state => {
+    apps.get(state).app.unmount()
+    apps.delete(state)
   }
   const visibility = hidden => {
     document.hidden = hidden
     document.dispatchEvent(new Event('visibilitychange'))
   }
-  return { mount, requests, sockets, reload, visibility }
+  const provided = state => apps.get(state).provides
+  return { mount, setProps, unmount, requests, sockets, reload, visibility, route, router, events, provided }
 }
 
 // 可复用挂载后的状态，验证异步请求完成后的真实 Vue 模板。
@@ -484,6 +514,9 @@ async function renderComponent(path, props, state, context = {}) {
   const { default: component } = await vite.ssrLoadModule('/src/frontend/' + path + '.vue')
   const app = createSSRApp(state ? { ...component, setup: () => state } : component, props)
   app.provide(routerKey, {})
+  if (context.route) app.provide(routeLocationKey, context.route)
+  if (context.appConfig) app.provide('appConfig', context.appConfig)
+  if (context.activeThemeOptions) app.provide('activeThemeOptions', context.activeThemeOptions)
   app.component('RouterLink', { render() { return h('a', this.$slots.default()) } })
   return renderToString(app, context)
 }
@@ -502,6 +535,7 @@ test('首页导航保留三种视图和可选货币切换，不再包含搜索�
 })
 
 const dashboardSource = readFileSync(new URL('../src/frontend/views/Dashboard.vue', import.meta.url), 'utf8')
+const navbarSource = readFileSync(new URL('../src/frontend/components/GlassNavbar.vue', import.meta.url), 'utf8')
 const overviewMetrics = html => html.split(/<span class="overview-metric"[^>]*>/).slice(1)
 const metricPair = metric => metric.split(/<span class="overview-number"[^>]*>/)
   .map(part => part.replace(/<[^>]*>/g, ' ').trim().replace(/\s+/g, ' '))
@@ -860,7 +894,7 @@ test('探测面板用最新丢包率判断延迟，空行文字使用弱化色',
 })
 
 test('主题抽屉在明暗切换后为每个色块使用自己的前景色', async t => {
-  const { mount } = frontendFixture(t, {}, () => Response.json({}))
+  const { mount } = frontendFixture(t, { authorization: true }, () => Response.json({}))
   const drawer = await mount('components/ThemeConfigDrawer')
   await drawer.showDrawer()
   assert.equal(drawer.draft.accent_color, 'monochrome')
@@ -877,6 +911,1568 @@ test('主题抽屉在明暗切换后为每个色块使用自己的前景色', as
     }
   }
   await drawer.cancel()
+})
+
+test('后台未登录时隐藏主题设置抽屉按钮且拒绝打开或保存，登录后或失效时实时同步', async t => {
+  let status = 200
+  const config = {
+    authorization: true,
+    site_configs: [{ authorization: false }, { authorization: true }]
+  }
+  let loggedIn = false
+  const { mount, requests } = frontendFixture(t, config, url => {
+    if (url.endsWith('/api/config')) return Response.json({ authorization: loggedIn && url.startsWith(bases[1]) })
+    return status === 401 ? new Response(null, { status: 401 }) : Response.json({ success: true })
+  })
+  await mount('App')
+
+  // 未登录且即使残留过期 token，站点 authorization=false 时也必须隐藏按钮并禁止打开/保存
+  storage.set(siteATokenKey, 'expired')
+  const guestNavbarHtml = await renderComponent('components/GlassNavbar', { mode: 'dashboard', apiIndex: 0 }, null, { appConfig: config })
+  assert.doesNotMatch(guestNavbarHtml, /theme-config-btn/)
+  const guestDrawer = await mount('components/ThemeConfigDrawer', { apiIndex: 0 })
+  assert.equal(guestDrawer.admin, false)
+  await guestDrawer.showDrawer()
+  assert.equal(guestDrawer.open, false)
+  await guestDrawer.save()
+  assert.equal(guestDrawer.saved, false)
+  assert.equal(guestDrawer.error, guestDrawer.trans.themeConfigLoginRequired)
+  assert.equal(requests.length, 0)
+
+  // 仅靠服务端 authorization=true（如 HttpOnly Cookie）也可显示按钮并保存
+  storage.clear()
+  const authedNavbarHtml = await renderComponent('components/GlassNavbar', { mode: 'detail', apiIndex: 1 }, null, { appConfig: config })
+  assert.match(authedNavbarHtml, /theme-config-btn/)
+  assert.match(authedNavbarHtml, /navbar-lang-btn/)
+  assert.doesNotMatch(authedNavbarHtml, /<select\b/)
+  const authedDrawer = await mount('components/ThemeConfigDrawer', { apiIndex: 1 })
+  assert.equal(authedDrawer.admin, true)
+  await authedDrawer.showDrawer()
+  assert.equal(authedDrawer.open, true)
+  await authedDrawer.save()
+  assert.equal(authedDrawer.saved, true)
+  assert.equal(authedDrawer.open, false)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].url, bases[1] + '/api/theme_options')
+  assert.equal(requests[0].credentials, 'include')
+  assert.equal(new Headers(requests[0].headers).has('Authorization'), false)
+
+  // 保存时若后端返回 401，报错而非提示保存成功，并撤销管理员状态隐藏按钮
+  status = 401
+  await authedDrawer.showDrawer()
+  const previousTheme = authedDrawer.currentTheme
+  const previousOptions = config.site_configs[1].theme_options
+  const published = []
+  window.addEventListener('theme-options-changed', e => published.push(e.detail))
+  authedDrawer.draft.appearance_mode = previousTheme === 'light' ? 'dark' : 'light'
+  await authedDrawer.changeLanguage({ target: { value: 'zh' } })
+  assert.equal(authedDrawer.currentLang, 'zh')
+  assert.notEqual(authedDrawer.currentTheme, previousTheme)
+  const beforeSave = published.length
+  await authedDrawer.save()
+  await nextTurn()
+  assert.equal(authedDrawer.saved, false)
+  assert.equal(authedDrawer.admin, false)
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(config.authorization, false)
+  assert.equal(authedDrawer.currentTheme, previousTheme)
+  assert.equal(authedDrawer.currentLang, 'en')
+  assert.equal(storage.has('language_preference'), false)
+  assert.deepEqual(published.slice(beforeSave), [previousOptions])
+  assert.equal(authedDrawer.error, authedDrawer.trans.themeConfigLoginRequired)
+  assert.equal(authedDrawer.open, false)
+  const ctx = {}
+  assert.doesNotMatch(await renderComponent('components/ThemeConfigDrawer', { apiIndex: 1 }, authedDrawer, ctx), /theme-config-btn/)
+  assert.match(ctx.teleports.body, /role="alert"/)
+  assert.ok(ctx.teleports.body.includes(authedDrawer.trans.themeConfigLoginRequired))
+  assert.doesNotMatch(ctx.teleports.body, /role="dialog"|role="status"/)
+
+  // 其他标签页登录或退出通过 storage 事件同步显示与关闭
+  const loginEvent = new Event('storage')
+  loginEvent.key = siteBTokenKey
+  loginEvent.newValue = 'fresh-token'
+  loggedIn = true
+  window.dispatchEvent(loginEvent)
+  assert.equal(authedDrawer.admin, false)
+  await nextTurn()
+  assert.equal(guestDrawer.admin, false)
+  assert.equal(authedDrawer.admin, true)
+  await authedDrawer.showDrawer()
+  assert.equal(authedDrawer.open, true)
+  const logoutEvent = new Event('storage')
+  logoutEvent.key = siteBTokenKey
+  logoutEvent.newValue = null
+  loggedIn = false
+  window.dispatchEvent(logoutEvent)
+  await nextTurn()
+  assert.equal(authedDrawer.admin, false)
+  assert.equal(authedDrawer.open, false)
+})
+
+const drawerPath = 'components/ThemeConfigDrawer'
+const navbarPath = 'components/GlassNavbar'
+const adminPath = 'views/admin/index'
+const siteATokenKey = 'jwt_token:' + bases[0]
+const siteBTokenKey = 'jwt_token:' + bases[1]
+const storageEvent = (key, newValue = null) => window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue }))
+const syncEvent = index => storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[index], v: 1, t: 123 }))
+const twoSites = () => ({
+  authorization: true,
+  site_configs: [
+    { authorization: true, theme_options: { accent_color: 'blue' } },
+    { authorization: true, theme_options: { accent_color: 'rose' } }
+  ]
+})
+function deferredResponse() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('主题抽屉拒绝缺失授权、非布尔授权、空站点和非法索引，不采信过期令牌或汇总权限', async t => {
+  const config = {}
+  const { mount, requests, unmount } = frontendFixture(t, config)
+  storage.set(siteATokenKey, 'expired')
+  const refuse = async apiIndex => {
+    const drawer = await mount(drawerPath, { apiIndex })
+    assert.equal(drawer.admin, false)
+    assert.equal(drawer.getTargetConfig(), null)
+    assert.doesNotMatch(await renderComponent(drawerPath, { apiIndex }, drawer), /theme-config-btn/)
+    await drawer.showDrawer()
+    assert.equal(drawer.open, false)
+    await drawer.save()
+    assert.equal(drawer.error, drawer.trans.themeConfigLoginRequired)
+    assert.equal(drawer.saved, false)
+    unmount(drawer)
+  }
+  await refuse(0)
+  Object.assign(config, twoSites())
+  for (const slot of [null, {}, { authorization: 'true' }]) {
+    config.site_configs[1] = slot
+    await refuse(1)
+  }
+  for (const index of [-1, 0.5, 2, 99]) await refuse(index)
+  assert.equal(config.site_configs[0].authorization, true)
+  assert.equal(config.authorization, true)
+  assert.equal(requests.length, 0)
+})
+
+test('保存前已失去权限时立即回滚、不发送请求，另外一站仍有权限', async t => {
+  const config = twoSites()
+  const { mount, requests } = frontendFixture(t, config)
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  drawer.draft.accent_color = 'amber'
+  config.site_configs[1].authorization = false
+  await drawer.save()
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, false)
+  assert.equal(config.authorization, true)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'rose')
+  assert.equal(requests.length, 0)
+  const ctx = {}
+  await renderComponent(drawerPath, { apiIndex: 1 }, drawer, ctx)
+  assert.match(ctx.teleports.body, /role="alert"/)
+  assert.ok(ctx.teleports.body.includes(drawer.trans.themeConfigLoginRequired))
+})
+
+test('200 HTML、空数据或非严格成功响应都保留草稿并显示失败提示', async t => {
+  const config = twoSites()
+  const responses = [new Response('<html>login</html>'), ...[null, {}, { success: false }, { success: 1 }].map(data => Response.json(data))]
+  const { mount } = frontendFixture(t, config, () => responses.shift())
+  const drawer = await mount(drawerPath)
+  await drawer.showDrawer()
+  drawer.draft.accent_color = 'amber'
+  while (responses.length) {
+    await drawer.save()
+    assert.equal(drawer.open, true)
+    assert.equal(drawer.saved, false)
+    assert.equal(drawer.error, drawer.trans.saveFailed)
+    assert.equal(config.site_configs[0].theme_options.accent_color, 'blue')
+    const ctx = {}
+    await renderComponent(drawerPath, {}, drawer, ctx)
+    assert.match(ctx.teleports.body, /role="alert"/)
+    assert.doesNotMatch(ctx.teleports.body, /role="status"/)
+  }
+})
+
+test('两个已授权站点之间切换也会关闭抽屉，不能把旧草稿提交到新站点', async t => {
+  const config = twoSites()
+  const { mount, requests, setProps } = frontendFixture(t, config, () => Response.json({ success: true }))
+  const drawer = await mount(drawerPath)
+  await drawer.showDrawer()
+  drawer.draft.accent_color = 'amber'
+  await setProps(drawer, { apiIndex: 1 })
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, true)
+  await drawer.save()
+  assert.equal(requests.length, 0)
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'rose')
+  await drawer.save()
+  assert.equal(requests[0].url, bases[1] + '/api/theme_options')
+  assert.equal(requests[0].body.theme_options.accent_color, 'rose')
+})
+
+for (const action of ['切站', '卸载']) {
+  for (const status of [200, 401]) {
+    test(`保存途中${action}后丢弃旧 ${status}，不写主题、不撤销授权、不提示`, async t => {
+      const pending = deferredResponse()
+      const config = twoSites()
+      const { mount, setProps, unmount } = frontendFixture(t, config, () => pending.promise)
+      storage.set(siteATokenKey, 'active')
+      await mount('App')
+      const drawer = await mount(drawerPath)
+      await drawer.showDrawer()
+      drawer.draft.accent_color = 'amber'
+      const save = drawer.save()
+      if (action === '切站') {
+        await setProps(drawer, { apiIndex: 1 })
+        await setProps(drawer, { apiIndex: 0 })
+        await drawer.showDrawer()
+      } else {
+        unmount(drawer)
+      }
+      const publish = t.mock.fn()
+      window.addEventListener('theme-options-changed', publish)
+      window.addEventListener('cfsm-auth-changed', publish)
+      pending.resolve(Response.json({ success: true }, { status }))
+      await save
+      assert.equal(publish.mock.callCount(), 0)
+      assert.deepEqual(config, twoSites())
+      assert.equal(storage.get(siteATokenKey), 'active')
+      assert.equal(drawer.saved, false)
+      assert.equal(drawer.loginRequired, false)
+      assert.equal(drawer.open, action === '切站')
+    })
+  }
+}
+
+test('登录凭据校验失败与重新登录前的旧 401 都不会撤销当前会话', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount } = frontendFixture(t, config, (url, count, { body }) => {
+    if (url.endsWith('/api/theme_options')) return pending.promise
+    if (body.password === 'correct') return Response.json({ success: true, token: 'fresh' })
+    return new Response(null, { status: 401 })
+  })
+  const { login, logout } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const { http, getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  storage.set(siteATokenKey, 'active')
+  await mount('App')
+  const drawer = await mount(drawerPath)
+  await drawer.showDrawer()
+  const notify = t.mock.fn()
+  window.addEventListener('cfsm-auth-changed', notify)
+  const version = getAuthVersion()
+  assert.equal((await login('admin', 'wrong')).status, 401)
+  assert.equal((await http.post('/admin/api', { action: 'passkey_login_verify' })).status, 401)
+  assert.equal((await http.post('/other', {}, { isAuthAttempt: true })).status, 401)
+  assert.equal(storage.get(siteATokenKey), 'active')
+  assert.equal(getAuthVersion(), version)
+  assert.equal(drawer.open, true)
+  const saving = drawer.save()
+  await login('admin', 'correct')
+  assert.ok(getAuthVersion() > version)
+  const nonce = storage.get('cfsm_auth_sync')
+  assert.ok(nonce)
+  pending.resolve(new Response(null, { status: 401 }))
+  await saving
+  assert.equal(storage.get(siteATokenKey), 'fresh')
+  assert.equal(drawer.admin, true)
+  assert.equal(drawer.loginRequired, false)
+  assert.deepEqual(config, twoSites())
+  assert.equal(notify.mock.callCount(), 0)
+  assert.equal(window.location.assign.mock.callCount(), 0)
+  storage.delete(siteATokenKey)
+  logout()
+  assert.notEqual(storage.get('cfsm_auth_sync'), nonce)
+})
+
+test('同标签其他请求的 401 仅撤销目标站，抽屉卸载时根组件仍同步，卸载后移除监听', async t => {
+  const config = twoSites()
+  const { mount, unmount } = frontendFixture(t, config, () => new Response(null, { status: 401 }))
+  const { http, getAuthVersion, notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const root = await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  storage.set(siteATokenKey, 'site-a')
+  storage.set(siteBTokenKey, 'expired')
+  const before = getAuthVersion(bases[1])
+  const events = []
+  window.addEventListener('cfsm-auth-changed', e => events.push(e.detail))
+  await http.getByIndex('/api/history/all', 1, { autoRedirect: false })
+  assert.equal(getAuthVersion(bases[1]), before + 1)
+  assert.deepEqual(events, [{ baseUrl: bases[1], authorized: false, authVersion: getAuthVersion(bases[1]) }])
+  assert.equal(storage.has(siteBTokenKey), false)
+  assert.equal(storage.get(siteATokenKey), 'site-a')
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, false)
+  assert.equal(config.site_configs[0].authorization, true)
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(config.authorization, true)
+  unmount(drawer)
+  await http.getByIndex('/admin/api', 0, { autoRedirect: false })
+  assert.equal(storage.has('jwt_token'), false)
+  assert.equal(storage.has(siteATokenKey), false)
+  assert.equal(config.authorization, false)
+  window.dispatchEvent(new CustomEvent('cfsm-auth-changed', { detail: { apiIndex: 1, authorized: true, authVersion: getAuthVersion(bases[1]) } }))
+  assert.equal(config.authorization, true)
+  assert.equal(config.site_configs[1].authorization, true)
+  assert.equal(drawer.admin, false)
+  unmount(root)
+  notifyAuthChanged(bases[1], false)
+  assert.equal(config.authorization, true)
+})
+
+test('403 刷新只依据目标站的 Turnstile 开关，正确识别字符串 false', async t => {
+  const config = twoSites()
+  config.turnstile_enabled = true
+  config.site_configs[1].turnstile_enabled = 'false'
+  const { mount, reload } = frontendFixture(t, config, () => new Response(null, { status: 403 }))
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  await drawer.save()
+  assert.equal(reload.mock.callCount(), 0)
+  assert.ok(drawer.error.startsWith(drawer.trans.saveFailed))
+  config.turnstile_enabled = false
+  config.site_configs[1].turnstile_enabled = 'true'
+  await drawer.save()
+  assert.equal(reload.mock.callCount(), 1)
+})
+
+test('跨标签页只复核目标站，乱序响应、切站和卸载不会回写，Cookie 退出也会回滚', async t => {
+  const config = twoSites()
+  const pending = []
+  const { mount, setProps, unmount, requests } = frontendFixture(t, config, () => {
+    const response = deferredResponse()
+    pending.push(response)
+    return response.promise
+  })
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  storage.set('turnstile_token', 'unused')
+  storage.set('turnstile_verified', 'unused')
+  storageEvent('other')
+  storageEvent(siteATokenKey, 'site-a')
+  syncEvent(0)
+  assert.equal(requests.length, 0)
+  storageEvent(siteBTokenKey, 'untrusted')
+  syncEvent(1)
+  assert.equal(requests.length, 2)
+  for (const request of requests) {
+    assert.equal(request.url, bases[1] + '/api/config')
+    assert.equal(request.credentials, 'include')
+    assert.deepEqual(request.headers, { 'Content-Type': 'application/json' })
+    assert.ok(request.signal instanceof AbortSignal)
+  }
+  pending[1].resolve(Response.json({ authorization: false, theme_options: { accent_color: 'amber' }, turnstile_enabled: 'false' }))
+  await nextTurn()
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, false)
+  pending[0].resolve(Response.json({ authorization: true, theme_options: { accent_color: 'blue' } }))
+  await nextTurn()
+  assert.equal(drawer.admin, false)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+  assert.equal(config.site_configs[1].turnstile_enabled, false)
+  assert.equal(config.authorization, true)
+
+  storageEvent(null)
+  syncEvent(1)
+  pending[3].resolve(Response.json({ authorization: true, turnstile_enabled: 'true', theme_options: { accent_color: 'rose' } }))
+  await nextTurn()
+  assert.equal(drawer.admin, true)
+  assert.equal(config.site_configs[1].turnstile_enabled, true)
+  pending[2].resolve(new Response(null, { status: 401 }))
+  await nextTurn()
+  assert.equal(drawer.admin, true)
+  // 非撤权通知只触发复核，切站后不能应用旧站的复核结果。
+  syncEvent(1)
+  await setProps(drawer, { apiIndex: 0 })
+  pending[4].resolve(Response.json({ authorization: false }))
+  await nextTurn()
+  assert.equal(config.site_configs[1].authorization, true)
+  storageEvent(siteATokenKey, 'site-b-token')
+  assert.equal(requests.at(-1).url, bases[0] + '/api/config')
+  pending[5].resolve(Response.json({ authorization: false }))
+  await nextTurn()
+  assert.equal(config.site_configs[0].authorization, false)
+  assert.equal(drawer.admin, false)
+  syncEvent(0)
+  unmount(drawer)
+  pending[6].resolve(Response.json({ authorization: true }))
+  await nextTurn()
+  syncEvent(0)
+  assert.equal(config.site_configs[0].authorization, false)
+  assert.equal(requests.length, 7)
+})
+
+test('普通列表、渐进加载和单机详情在合并前按来源同步布尔授权，无额外请求，旧版本不回写', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  let auth = [false, true]
+  const { mount, requests } = frontendFixture(t, config, (url, count) => count === 6
+    ? pending.promise
+    : Response.json({ servers: [], sysConfig: { authorization: auth[bases.indexOf(new URL(url).origin)] } }))
+  const { fetchServersAll, fetchServersAllWithProgress, fetchServerDetail, logout } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  await mount('App')
+  const drawer = await mount(drawerPath)
+  const events = []
+  window.addEventListener('cfsm-auth-changed', e => events.push(e.detail))
+  await fetchServersAll()
+  assert.deepEqual(events, bases.map((baseUrl, i) => ({ baseUrl, authorized: auth[i], authVersion: getAuthVersion(baseUrl) })))
+  assert.equal(drawer.admin, false)
+  auth = [true, false]
+  const counts = []
+  await fetchServersAllWithProgress(() => counts.push(events.length))
+  assert.deepEqual(counts, [3, 4])
+  assert.equal(drawer.admin, true)
+  assert.deepEqual(config.site_configs.map(site => site.authorization), auth)
+  auth = [false, false]
+  await fetchServerDetail('node', 0)
+  assert.equal(config.authorization, false)
+  const old = fetchServerDetail('node', 1)
+  logout(bases[1])
+  pending.resolve(Response.json({ sysConfig: { authorization: true } }))
+  await old
+  auth = ['true', null]
+  await fetchServersAll()
+  assert.equal(config.authorization, false)
+  assert.equal(events.length, 5)
+  assert.deepEqual(requests.map(r => r.url), [
+    ...bases.map(base => base + '/api/servers'), ...bases.map(base => base + '/api/servers'),
+    ...bases.map(base => base + '/api/server?id=node'), ...bases.map(base => base + '/api/servers')
+  ])
+})
+
+test('跨标签页退出后普通和渐进列表都丢弃 B 的私有快照，首页只展示和订阅 A', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount, sockets, requests } = frontendFixture(t, config, async url => {
+    const hidden = url.startsWith(bases[1])
+    if (hidden) await pending.promise
+    const id = hidden ? 'hidden-b' : 'visible-a'
+    return Response.json({
+      servers: [{ id, name: id }], latestReportUpdates: [{ serverId: id, samples: [{ cpu: 80 }] }],
+      stats: { total: 1, online: 1 }, regionStats: { [id]: 1 },
+      sysConfig: { authorization: true, show_price: hidden }
+    })
+  })
+  const { fetchServersAll, fetchServersAllWithProgress } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const page = await mount('views/Dashboard')
+  const partials = []
+  const plain = fetchServersAll()
+  const progressive = fetchServersAllWithProgress(data => partials.push(data.servers.map(s => s.id)))
+  assert.equal(requests.filter(r => r.url === bases[1] + '/api/servers').length, 3)
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  pending.resolve()
+  for (const result of await Promise.all([plain, progressive])) {
+    assert.deepEqual(result.servers.map(s => s.id), ['visible-a'])
+    assert.deepEqual(result.latestReportUpdates.map(u => u.serverId), ['visible-a'])
+    assert.equal(result.stats.total, 1)
+    assert.equal(result.stats.online, 1)
+    assert.deepEqual(result.regionStats, { 'visible-a': 1 })
+    assert.equal(result.sysConfig.show_price, false)
+  }
+  await nextTurn()
+  assert.ok(partials.length > 0 && partials.every(ids => !ids.includes('hidden-b')))
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+  assert.deepEqual(page.servers.map(s => s.id), ['visible-a'])
+  assert.doesNotMatch(await renderComponent('views/Dashboard', {}, page), /hidden-b/)
+  assert.deepEqual(sockets.map(s => new URL(s.url).host), ['a.example'])
+})
+
+test('首页恢复可见时 B 先返回私有节点，等待 A 期间退出 B，最终只渲染和订阅 A', async t => {
+  const config = twoSites()
+  const pendingA = deferredResponse()
+  let refreshing = false
+  const { mount, visibility, sockets, requests } = frontendFixture(t, config, url => {
+    if (!refreshing) return Response.json({ servers: [{ id: 'old' }], sysConfig: { show_price: false } })
+    if (url.startsWith(bases[0])) return pendingA.promise
+    return Response.json({
+      servers: [{ id: 'hidden-b', name: 'hidden-b' }],
+      latestReportUpdates: [{ serverId: 'hidden-b', samples: [{ ts: Date.now(), data: { cpu: 80 } }] }],
+      sysConfig: { authorization: true, show_price: false }
+    })
+  })
+  await mount('App')
+  const page = await mount('views/Dashboard')
+  assert.equal(sockets.length, 2)
+  visibility(true)
+  assert.ok(sockets.every(socket => socket.closed))
+  const notifications = []
+  window.addEventListener('cfsm-auth-changed', event => notifications.push(event.detail.baseUrl))
+  refreshing = true
+  visibility(false)
+  await nextTurn()
+  assert.deepEqual(notifications, [bases[1]])
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  pendingA.resolve(Response.json({
+    servers: [{ id: 'visible-a', name: 'visible-a' }], sysConfig: { authorization: true, show_price: false }
+  }))
+  await nextTurn()
+  assert.deepEqual(notifications, [bases[1], bases[0]])
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+  assert.equal(requests.length, 4)
+  assert.deepEqual(page.servers.map(s => s.id), ['visible-a'])
+  assert.equal(page.playbackBuffers.has('1:hidden-b'), false)
+  const html = await renderComponent('views/Dashboard', {}, page)
+  assert.match(html, /visible-a/)
+  assert.doesNotMatch(html, /hidden-b/)
+  assert.deepEqual(sockets.slice(2).map(socket => new URL(socket.url).host), ['a.example'])
+  sockets[2].dispatchEvent(new Event('open'))
+  assert.deepEqual(sockets[2].subscription.ids, ['visible-a'])
+})
+
+test('渐进列表每次回调及最终返回都重新核对授权，已发出的快照保持独立', async t => {
+  const a = deferredResponse()
+  const { mount } = frontendFixture(t, twoSites(), async url => {
+    const id = url.startsWith(bases[0]) ? 'a' : 'b'
+    if (id === 'a') await a.promise
+    return Response.json({
+      servers: [{ id }], latestReportUpdates: [{ serverId: id, samples: [] }],
+      stats: { total: 1 }, regionStats: { [id]: 1 }, sysConfig: { authorization: true, show_tf: false }
+    })
+  })
+  const { fetchServersAllWithProgress } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const snapshots = []
+  const result = await fetchServersAllWithProgress(snapshot => {
+    snapshots.push(snapshot)
+    const baseUrl = snapshots.length === 1 ? bases[1] : bases[0]
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl, action: 'logout' }))
+    a.resolve()
+  })
+  assert.deepEqual(snapshots.map(s => s.servers.map(node => node.id)), [['b'], ['a']])
+  assert.deepEqual(snapshots.map(s => s.stats.total), [1, 1])
+  assert.deepEqual(snapshots[1].regionStats, { a: 1 })
+  assert.deepEqual(snapshots[1].latestReportUpdates.map(u => u.serverId), ['a'])
+  assert.deepEqual(result.servers, [])
+  assert.deepEqual(result.latestReportUpdates, [])
+  assert.equal(result.stats.total, 0)
+  assert.deepEqual(result.regionStats, {})
+  assert.equal(result.sysConfig.show_tf, true)
+})
+
+test('首页首屏已经展示 B 时，退出后的空进度快照立即清空 B，无需等待末站', async t => {
+  const a = deferredResponse()
+  const c = deferredResponse()
+  const config = twoSites()
+  config.site_configs.push(null)
+  const { mount } = frontendFixture(t, config, url => {
+    if (url.startsWith(bases[0])) return a.promise
+    if (url.startsWith(bases[1])) return Response.json({
+      servers: [{ id: 'hidden-b' }], sysConfig: { authorization: true, show_price: false }
+    })
+    return c.promise
+  })
+  const { initConfig } = await vite.ssrLoadModule('/src/frontend/utils/config.js')
+  const configure = async sites => {
+    document.querySelector = selector => selector === 'meta[name="apiBase"]' ? { content: sites.join(',') } : null
+    await initConfig()
+  }
+  await configure([...bases, 'https://c.example'])
+  try {
+    await mount('App')
+    const page = await mount('views/Dashboard')
+    assert.deepEqual(page.servers.map(s => s.id), ['hidden-b'])
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    a.resolve(Response.json({ servers: [], sysConfig: { show_price: false } }))
+    await nextTurn()
+    assert.deepEqual(page.servers, [])
+  } finally {
+    c.resolve(Response.json({ servers: [], sysConfig: { show_price: false } }))
+    await nextTurn()
+    await configure(bases)
+  }
+})
+
+test('跨标签页退出后迟到的授权详情不显示隐藏节点、不查历史也不打开 WebSocket', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount, sockets, requests, route } = frontendFixture(t, config, url =>
+    url.includes('/api/server?') ? pending.promise : Response.json([]))
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  assert.equal(requests[0].url, bases[1] + '/api/server?id=node')
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  assert.equal(page.loading, false)
+  assert.equal(page.loadFailed, true)
+  assert.deepEqual(page.server, {})
+  assert.equal(requests.length, 1)
+  pending.resolve(Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } }))
+  await nextTurn()
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+  assert.equal(page.loadFailed, true)
+  assert.deepEqual(page.server, {})
+  assert.doesNotMatch(await renderComponent('views/ServerDetail', {}, page, { route, appConfig: config }), /hidden-b/)
+  assert.equal(requests.length, 1)
+  assert.equal(sockets.length, 0)
+})
+
+test('首次详情悬挂时隐藏并退出，恢复可见立即重新加载公开节点，旧请求不能干扰新连接', async t => {
+  const pending = deferredResponse()
+  const config = twoSites()
+  const history = [{ timestamp: Date.now(), cpu: 12 }]
+  const { mount, visibility, requests, sockets } = frontendFixture(t, config, (url, count) => {
+    if (count === 1) return pending.promise
+    if (url.includes('/history/')) return Response.json(history)
+    return Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } })
+  })
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  assert.equal(page.initInProgress, true)
+  visibility(true)
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  assert.equal(requests.length, 1)
+  assert.deepEqual(page.server, {})
+  assert.equal(page.initInProgress, false)
+  assert.equal(page.loadFailed, true)
+  visibility(false)
+  await nextTurn()
+  assert.deepEqual(requests.slice(1).map(r => r.url), [
+    bases[1] + '/api/server?id=node', bases[1] + '/api/history/all?id=node&hours=0.167'
+  ])
+  assert.equal(page.server.name, 'public-b')
+  assert.equal(page.loadFailed, false)
+  assert.equal(sockets.length, 1)
+  pending.resolve(Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } }))
+  await nextTurn()
+  assert.equal(page.server.name, 'public-b')
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.deepEqual(page.historyRows, history)
+  assert.equal(page.chartsReady, true)
+  assert.equal(requests.length, 3)
+  assert.equal(sockets.length, 1)
+  assert.ok(!sockets[0].closed)
+})
+
+for (const [scenario, logout, initial, authorized] of [
+  ['首次详情未返回时退出', true, true, false],
+  ['公开节点加载 48 小时历史后退出', true, false, false],
+  ['公开节点令牌变更', false, false, false],
+  ['已授权节点令牌变更', false, false, true]
+]) {
+  test(`${scenario}，抽屉先发起的配置复核不能取消恢复可见后的新详情`, async t => {
+    const old = deferredResponse()
+    const verify = deferredResponse()
+    const fresh = deferredResponse()
+    const realtime = [{ timestamp: Date.now(), cpu: 15 }]
+    let refreshing = false
+    const { mount, visibility, requests, sockets } = frontendFixture(t, twoSites(), url => {
+      if (url.endsWith('/api/config')) return refreshing ? verify.promise : Response.json({ authorization: true })
+      if (url.includes('/api/server?')) {
+        if (refreshing) return fresh.promise
+        if (initial) return old.promise
+        return Response.json({ id: 'node', name: 'before', sysConfig: { authorization: authorized } })
+      }
+      return Response.json(url.endsWith('hours=48') ? [{ timestamp: Date.now(), cpu: 88 }] : realtime)
+    })
+    const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const drawer = await mount(drawerPath, { apiIndex: 1 })
+    const page = await mount('views/ServerDetail')
+    if (!initial) {
+      if (!authorized) {
+        syncEvent(1)
+        await nextTurn()
+      }
+      assert.equal(drawer.admin, true)
+      page.setTimeRange(48)
+      await nextTurn()
+      assert.equal(page.displayedHours, 48)
+    }
+    visibility(true)
+    refreshing = true
+    const start = requests.length
+    const changes = []
+    window.addEventListener('cfsm-auth-changed', event => changes.push(event.detail))
+    if (logout) storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    else storageEvent(siteBTokenKey, 'changed')
+    visibility(false)
+    const urls = [bases[1] + '/api/config', bases[1] + '/api/server?id=node']
+    assert.deepEqual(requests.slice(start).map(r => r.url), urls)
+    verify.resolve(Response.json({ authorization: false }))
+    await nextTurn()
+    const denied = { baseUrl: bases[1], authorized: false, authVersion: getAuthVersion(bases[1]) }
+    assert.deepEqual(changes, logout ? [] : [denied])
+    assert.equal(drawer.admin, false)
+    assert.deepEqual(page.historyRows, [])
+    if (authorized) assert.equal(page.server, null)
+    assert.ok(sockets.every(socket => socket.closed))
+    fresh.resolve(Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } }))
+    await nextTurn()
+    if (initial) {
+      old.resolve(Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } }))
+      await nextTurn()
+    }
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.initialLoaded, true)
+    assert.equal(page.needsVisibilitySync, false)
+    assert.equal(page.server.name, 'public-b')
+    assert.equal(page.chartsReady, true)
+    assert.deepEqual(page.historyRows, realtime)
+    assert.deepEqual(requests.slice(start).map(r => r.url), [...urls, bases[1] + '/api/history/all?id=node&hours=0.167'])
+    assert.deepEqual(changes, logout ? [denied] : [denied, denied])
+    assert.equal(sockets.length, initial ? 1 : 2)
+    assert.equal(sockets.filter(socket => !socket.closed).length, 1)
+  })
+}
+
+test('抽屉晚于详情请求发起的配置复核确认访客，仍会中断旧详情刷新', async t => {
+  const pending = deferredResponse()
+  const { mount, visibility, sockets, requests } = frontendFixture(t, twoSites(), (url, count) => {
+    if (count === 1) return Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } })
+    if (url.endsWith('/api/config')) return Response.json({ authorization: false })
+    return url.includes('/history/') ? Response.json([]) : pending.promise
+  })
+  await mount('App')
+  await mount(drawerPath, { apiIndex: 1 })
+  const page = await mount('views/ServerDetail')
+  visibility(true)
+  visibility(false)
+  assert.equal(page.resyncing, true)
+  syncEvent(1)
+  await nextTurn()
+  assert.deepEqual(requests.slice(2).map(r => r.url), [bases[1] + '/api/server?id=node', bases[1] + '/api/config'])
+  assert.equal(page.resyncing, false)
+  pending.resolve(Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } }))
+  await nextTurn()
+  assert.equal(page.server.name, 'public-b')
+  assert.equal(sockets.length, 1)
+  assert.ok(sockets[0].closed)
+})
+
+for (const logout of [true, false]) {
+  test(`公开节点首次实时历史加载中${logout ? '跨标签页退出' : '抽屉复核确认访客'}，详情仍正常显示并连接`, async t => {
+    const pending = deferredResponse()
+    const config = twoSites()
+    const { mount, requests, route, sockets } = frontendFixture(t, config, url => {
+      if (url.includes('/api/server?')) return Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } })
+      if (url.endsWith('/api/config')) return Response.json({ authorization: false })
+      return pending.promise
+    })
+    await mount('App')
+    await mount(drawerPath, { apiIndex: 1 })
+    const page = await mount('views/ServerDetail')
+    assert.equal(requests.at(-1).url, bases[1] + '/api/history/all?id=node&hours=0.167')
+    assert.equal(page.historyPending, true)
+    assert.equal(page.initialLoaded, false)
+    assert.equal(page.chartsReady, true)
+    if (logout) storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    else syncEvent(1)
+    await nextTurn()
+    assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.historyPending, true)
+    const rows = [{ timestamp: Date.now(), cpu: 37 }]
+    pending.resolve(Response.json(rows))
+    await nextTurn()
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.initialLoaded, true)
+    assert.deepEqual(page.historyRows, rows)
+    const html = await renderComponent('views/ServerDetail', {}, page, { route, appConfig: config })
+    assert.match(html, /public-b/)
+    assert.match(html, /class="detail-ranges"/)
+    assert.doesNotMatch(html, /class="detail-state" role="alert"/)
+    assert.equal(requests.length, 3)
+    assert.equal(sockets.length, 1)
+    assert.ok(!sockets[0].closed)
+    sockets[0].dispatchEvent(new Event('open'))
+    assert.equal(sockets[0].subscription.scope, 'node')
+  })
+}
+
+test('访客详情登录后刷新期间同版本撤权，迟到的授权响应不能恢复抽屉权限或重连', async t => {
+  const pending = deferredResponse()
+  const config = twoSites()
+  const { mount, visibility, sockets, requests } = frontendFixture(t, config, (url, count) => {
+    if (count === 1) return Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } })
+    if (url.endsWith('/api/config')) return Response.json({ authorization: true })
+    if (url.includes('/history/')) return Response.json([{ timestamp: Date.now(), cpu: 88 }])
+    return pending.promise
+  })
+  const { getAuthVersion, notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  const page = await mount('views/ServerDetail')
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+  await nextTurn()
+  assert.equal(drawer.admin, true)
+  page.setTimeRange(48)
+  await nextTurn()
+  assert.equal(page.displayedHours, 48)
+  visibility(true)
+  visibility(false)
+  assert.equal(requests.at(-1).url, bases[1] + '/api/server?id=node')
+  assert.equal(page.resyncing, true)
+  const version = getAuthVersion(bases[1])
+  const events = []
+  window.addEventListener('cfsm-auth-changed', e => events.push(e.detail.authorized))
+  notifyAuthChanged(bases[1], false)
+  assert.deepEqual(page.historyRows, [])
+  assert.equal(drawer.admin, false)
+  pending.resolve(Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } }))
+  await nextTurn()
+  assert.equal(getAuthVersion(bases[1]), version)
+  assert.deepEqual(events, [false])
+  assert.equal(page.server.name, 'public-b')
+  assert.equal(page.isAuthorized(), false)
+  assert.equal(drawer.admin, false)
+  assert.equal(page.resyncing, false)
+  assert.equal(requests.length, 5)
+  assert.equal(sockets.length, 1)
+  assert.ok(sockets[0].closed)
+})
+
+for (const phase of ['恢复可见刷新状态', '首次加载历史']) {
+  test(`详情页${phase}期间跨标签页退出，清除旧私有节点和历史，不回放也不重连`, async t => {
+    const pending = deferredResponse()
+    const config = twoSites()
+    const detail = {
+      id: 'node', name: 'hidden-b', region: 'US', sysConfig: { authorization: true },
+      latestReportUpdates: [{ serverId: 'node', samples: [
+        { ts: Date.now(), data: { cpu: 10 } }, { ts: Date.now() + 30000, data: { cpu: 20 } }
+      ] }]
+    }
+    const history = [{ timestamp: Date.now(), cpu: 30, ping_ct: 42 }]
+    const duringHistory = phase === '首次加载历史'
+    const { mount, requests, sockets, route, visibility } = frontendFixture(t, config, (url, count) => {
+      if (count === 1) return Response.json(detail)
+      if (!duringHistory && url.includes('/api/history/all')) return Response.json(history)
+      return pending.promise
+    })
+    await mount('App')
+    const page = await mount('views/ServerDetail')
+    assert.equal(page.server.name, 'hidden-b')
+    assert.equal(page.config.authorization, true)
+    if (duringHistory) {
+      assert.equal(page.historyPending, true)
+      assert.match(requests.at(-1).url, /\/api\/history\/all\?/)
+    } else {
+      assert.equal(sockets.length, 1)
+      assert.deepEqual(page.historyRows, history)
+      visibility(true)
+      assert.equal(sockets[0].closed, true)
+      visibility(false)
+      assert.equal(requests.at(-1).url, bases[1] + '/api/server?id=node')
+    }
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    // 请求仍悬挂时，页面和内存中的私有数据就必须已经清空。
+    assert.equal(page.server, null)
+    assert.equal(page.summaryServer, null)
+    assert.equal(page.config, null)
+    assert.deepEqual(page.historyRows, [])
+    assert.equal(page.loadFailed, true)
+    assert.equal(page.chartsReady, false)
+    assert.equal(page.historyPending, false)
+    assert.ok(sockets.every(socket => socket.closed))
+    const pendingHtml = await renderComponent('views/ServerDetail', {}, page, { route, appConfig: config })
+    assert.match(pendingHtml, /role="alert"/)
+    assert.doesNotMatch(pendingHtml, /hidden-b/)
+    assert.equal(requests.length, duringHistory ? 2 : 3)
+    pending.resolve(Response.json(duringHistory ? history : detail))
+    await nextTurn()
+    assert.equal(page.chartsReady, false)
+    assert.equal(page.initialLoaded, false)
+    assert.equal(page.loadFailed, true)
+    assert.equal(page.server, null)
+    assert.equal(page.summaryServer, null)
+    assert.equal(page.config, null)
+    assert.deepEqual(page.historyRows, [])
+    assert.equal(page.historyLoaded, false)
+    assert.equal(page.historyPending, false)
+    assert.equal(page.latestReportReplayTimers.size, 0)
+    assert.equal(sockets.length, duringHistory ? 0 : 1)
+    assert.ok(sockets.every(socket => socket.closed))
+    const html = await renderComponent('views/ServerDetail', {}, page, { route, appConfig: config })
+    assert.match(html, /role="alert"/)
+    assert.doesNotMatch(html, /hidden-b/)
+  })
+}
+
+test('详情页刷新时退出，迟到的公开响应也不能单独恢复已销毁图表的详情', async t => {
+  const pending = deferredResponse()
+  const { mount, sockets, visibility } = frontendFixture(t, twoSites(), (url, count) => {
+    if (count === 1) return Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } })
+    if (url.includes('/history/')) return Response.json([])
+    return pending.promise
+  })
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  visibility(true)
+  visibility(false)
+  storageEvent(siteBTokenKey)
+  assert.equal(page.server, null)
+  pending.resolve(Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } }))
+  await nextTurn()
+  assert.equal(page.server, null)
+  assert.equal(page.loadFailed, true)
+  assert.equal(page.chartsReady, false)
+  assert.equal(sockets.length, 1)
+  assert.equal(sockets[0].closed, true)
+})
+
+for (const external of [false, true]) {
+  test(`详情刷新中${external ? '收到其他请求撤权' : '再次隐藏后收到公开详情'}，同版本撤权后 503 不能恢复旧节点`, async t => {
+    const pending = deferredResponse()
+    const { mount, visibility, requests, sockets } = frontendFixture(t, twoSites(), (url, count) => {
+      if (count === 1) return Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } })
+      if (url.includes('/history/')) return Response.json([{ timestamp: Date.now(), cpu: 50 }])
+      return count === 3 ? pending.promise : new Response(null, { status: 503 })
+    })
+    const { notifyAuthChanged, getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const page = await mount('views/ServerDetail')
+    const version = getAuthVersion(bases[1])
+    visibility(true)
+    visibility(false)
+    assert.equal(page.resyncing, true)
+    if (external) {
+      notifyAuthChanged(bases[1], false)
+      assert.equal(page.server, null)
+      visibility(true)
+      pending.resolve(new Response(null, { status: 503 }))
+    } else {
+      visibility(true)
+      pending.resolve(Response.json({ id: 'node', sysConfig: { authorization: false } }))
+    }
+    await nextTurn()
+    assert.equal(getAuthVersion(bases[1]), version)
+    assert.equal(page.server, null)
+    assert.deepEqual(page.historyRows, [])
+    assert.equal(page.chartsReady, false)
+    visibility(false)
+    await nextTurn()
+    assert.equal(requests.length, 4)
+    assert.equal(page.loadFailed, true)
+    assert.equal(page.server, null)
+    assert.equal(sockets.length, 1)
+    assert.ok(sockets[0].closed)
+  })
+}
+
+for (const view of ['ServerDetail', 'Dashboard']) {
+  test(`抽屉跨标签页复核确认访客后，${view} 立即清除本站私有数据和连接`, async t => {
+    const config = twoSites()
+    const { mount, requests, sockets } = frontendFixture(t, config, url => {
+      if (url.endsWith('/api/config')) return Response.json({ authorization: false })
+      if (url.includes('/history/')) return Response.json([{ timestamp: Date.now(), cpu: 88 }])
+      const id = url.startsWith(bases[1]) ? 'hidden-b' : 'visible-a'
+      return Response.json({ id, name: id, servers: [{ id }], sysConfig: { authorization: true, show_price: false } })
+    })
+    await mount('App')
+    const drawer = await mount(drawerPath, { apiIndex: 1 })
+    const page = await mount('views/' + view)
+    if (view === 'ServerDetail') {
+      page.setTimeRange(48)
+      await nextTurn()
+      assert.equal(page.displayedHours, 48)
+    }
+    const count = requests.length
+    const b = sockets.find(socket => socket.url.includes('b.example'))
+    assert.ok(!b.closed)
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+    await nextTurn()
+    assert.equal(drawer.admin, false)
+    assert.deepEqual(requests.slice(count).map(r => r.url), [bases[1] + '/api/config'])
+    assert.equal(b.closed, true)
+    if (view === 'ServerDetail') {
+      assert.equal(page.server, null)
+      assert.deepEqual(page.historyRows, [])
+      assert.equal(page.currentHours, 0.167)
+      assert.equal(page.chartsReady, false)
+    } else {
+      assert.deepEqual(page.servers.map(server => server.id), ['visible-a'])
+      assert.ok(!sockets.find(socket => socket.url.includes('a.example')).closed)
+    }
+  })
+}
+
+test('详情页隐藏期间退出，恢复可见后新返回的公开节点仍可连接', async t => {
+  const config = twoSites()
+  let authorized = true
+  const { mount, sockets, visibility } = frontendFixture(t, config, url => url.includes('/api/server?')
+    ? Response.json({ id: 'node', name: authorized ? 'before' : 'public-b', sysConfig: { authorization: authorized } })
+    : Response.json([]))
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  assert.equal(sockets.length, 1)
+  visibility(true)
+  authorized = false
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  visibility(false)
+  await nextTurn()
+  assert.equal(page.loadFailed, false)
+  assert.equal(page.server.name, 'public-b')
+  assert.equal(page.config.authorization, false)
+  assert.equal(sockets.length, 2)
+  assert.equal(sockets[0].closed, true)
+  sockets[1].dispatchEvent(new Event('open'))
+  assert.equal(sockets[1].subscription.scope, 'node')
+})
+
+test('撤权后重新初始化同一 GPU 的公开详情，四张图表均重建数据集', async t => {
+  let authorized = true
+  const gpu_info = [{ id: 'gpu-b', name: 'GPU B', info: 50, mem_used: 256, sm_clock: 900, power: 100 }]
+  const { mount, visibility } = frontendFixture(t, twoSites(), url => url.includes('/api/server?')
+    ? Response.json({ id: 'node', gpu_info, sysConfig: { authorization: authorized } })
+    : Response.json([{ timestamp: Date.now(), gpu_info }]))
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  assert.ok(page.lastGpuSignature.includes('gpu-b'))
+  visibility(true)
+  authorized = false
+  storageEvent(siteBTokenKey)
+  assert.equal(page.server, null)
+  // 无画布的测试环境只替代图表实例，仍执行真实的初始化、数据集重建和历史回填。
+  const keys = ['gpu', 'gpuMem', 'gpuClock', 'gpuPower']
+  for (const def of page.CHART_DEFS.filter(def => keys.includes(def.key))) {
+    def.ref = () => {
+      page.charts[def.key] = { data: { datasets: [] }, update() {}, destroy() {} }
+    }
+  }
+  visibility(false)
+  await nextTurn()
+  assert.equal(page.chartsReady, true)
+  for (const key of keys) {
+    const { datasets } = page.charts[key].data
+    assert.deepEqual(datasets.map(d => d.gpuId), ['gpu-b'])
+    assert.equal(datasets[0].data.length, 1)
+  }
+})
+
+for (const phase of ['已加载', '请求未返回', '访客跨标签页登录后加载']) {
+  test(`公开节点 48 小时历史${phase}时退出，恢复可见只加载实时历史并重连`, async t => {
+    const guest = phase === '访客跨标签页登录后加载'
+    const pending = phase === '请求未返回' ? deferredResponse() : null
+    const restricted = [{ timestamp: Date.now() - 36 * 3600000, cpu: 88, ping_ct: 42 }]
+    const realtime = [{ timestamp: Date.now(), cpu: 17 }]
+    let authorized = !guest
+    const { mount, requests, sockets, visibility } = frontendFixture(t, twoSites(), url => {
+      if (url.includes('/api/server?')) return Response.json({
+        id: 'node', name: 'public-b', sysConfig: { authorization: authorized }
+      })
+      if (url.endsWith('hours=48')) return pending ? pending.promise : Response.json(restricted)
+      return Response.json(realtime)
+    })
+    await mount('App')
+    const page = await mount('views/ServerDetail')
+    if (guest) {
+      storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+      const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+      notifyAuthChanged(bases[1], true)
+      assert.equal(page.config.authorization, false)
+      page.charts.cpu = { data: { datasets: [{ data: [] }] }, update() {}, destroy() {} }
+    }
+    page.setTimeRange(48)
+    await nextTurn()
+    assert.equal(page.currentHours, 48)
+    assert.equal(page.historyPending, !!pending)
+    if (!pending) assert.deepEqual(page.historyRows, restricted)
+    if (guest) assert.equal(page.charts.cpu.data.datasets[0].data.length, 1)
+    visibility(true)
+    authorized = false
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    assert.equal(requests.length, 3)
+    assert.equal(page.currentHours, 0.167)
+    assert.equal(page.displayedHours, 0.167)
+    assert.equal(page.historyPending, false)
+    assert.deepEqual(page.historyRows, [])
+    if (guest) {
+      assert.equal(page.server.name, 'public-b')
+      assert.equal(page.historyLoaded, true)
+      assert.equal(page.needsHistoryReload, true)
+      assert.deepEqual(page.charts.cpu.data.datasets[0].data, [])
+    }
+    visibility(false)
+    await nextTurn()
+    assert.deepEqual(requests.slice(3).map(r => r.url), [
+      bases[1] + '/api/server?id=node', bases[1] + '/api/history/all?id=node&hours=0.167'
+    ])
+    assert.equal(page.server.name, 'public-b')
+    assert.equal(page.config.authorization, false)
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.chartsReady, true)
+    assert.deepEqual(page.historyRows, realtime)
+    assert.equal(page.needsHistoryReload, false)
+    if (pending) {
+      pending.resolve(Response.json(restricted))
+      await nextTurn()
+      assert.deepEqual(page.historyRows, realtime)
+      assert.equal(page.displayedHours, 0.167)
+      assert.equal(page.currentHours, 0.167)
+    }
+    assert.equal(sockets.length, 2)
+    assert.ok(sockets[0].closed && !sockets[1].closed)
+    sockets[1].dispatchEvent(new Event('open'))
+    assert.equal(sockets[1].subscription.scope, 'node')
+  })
+}
+
+test('公开详情刷新确认访客权限时，即使没有退出通知也要降级历史', async t => {
+  let authorized = true
+  const { mount, requests, sockets, visibility } = frontendFixture(t, twoSites(), url => {
+    if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: authorized } })
+    return Response.json(url.endsWith('hours=48') ? [{ timestamp: Date.now(), cpu: 88 }] : [])
+  })
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  page.setTimeRange(48)
+  await nextTurn()
+  assert.equal(page.historyRows.length, 1)
+  visibility(true)
+  authorized = false
+  visibility(false)
+  await nextTurn()
+  assert.equal(page.config.authorization, false)
+  assert.equal(page.currentHours, 0.167)
+  assert.deepEqual(page.historyRows, [])
+  assert.equal(requests.at(-1).url, bases[1] + '/api/history/all?id=node&hours=0.167')
+  assert.equal(sockets.length, 2)
+  assert.ok(!sockets[1].closed)
+})
+
+for (const reason of ['跨标签页退出', '抽屉复核拒绝']) {
+  test(`公开节点可见时${reason}清除 48 小时历史，保留时间范围按钮且可切换至 1 小时`, async t => {
+    let authorized = true
+    const rows = [{ timestamp: Date.now(), cpu: 15 }]
+    const config = twoSites()
+    const { mount, requests, route, visibility } = frontendFixture(t, config, url => {
+      if (url.endsWith('/api/config')) return Response.json({ authorization: authorized })
+      if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: false } })
+      return Response.json(url.endsWith('hours=48') ? [{ timestamp: Date.now(), cpu: 81 }] : rows)
+    })
+    await mount('App')
+    if (reason === '抽屉复核拒绝') await mount(drawerPath, { apiIndex: 1 })
+    const page = await mount('views/ServerDetail')
+    syncEvent(1)
+    if (reason === '跨标签页退出') {
+      const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+      notifyAuthChanged(bases[1], true)
+    }
+    await nextTurn()
+    page.setTimeRange(48)
+    await nextTurn()
+    assert.equal(page.displayedHours, 48)
+    const count = requests.length
+    authorized = false
+    if (reason === '跨标签页退出') storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    else storageEvent(siteBTokenKey, 'changed')
+    await nextTurn()
+    assert.deepEqual(requests.slice(count).map(r => r.url), reason === '跨标签页退出' ? [] : [bases[1] + '/api/config'])
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.currentHours, 0.167)
+    assert.deepEqual(page.historyRows, [])
+    assert.equal(page.historyLoaded, true)
+    assert.match(await renderComponent('views/ServerDetail', {}, page, { route, appConfig: config }), /class="detail-ranges"/)
+    page.setTimeRange(1)
+    await nextTurn()
+    assert.equal(requests.at(-1).url, bases[1] + '/api/history/all?id=node&hours=1')
+    assert.deepEqual(page.historyRows, rows)
+    const afterSelection = requests.length
+    visibility(true)
+    visibility(false)
+    await nextTurn()
+    assert.equal(page.displayedHours, 1)
+    assert.deepEqual(requests.slice(afterSelection).map(r => r.url), [bases[1] + '/api/server?id=node'])
+  })
+}
+
+test('公开节点切换登录会话后，即使仍有权限也不接收旧会话的 48 小时历史', async t => {
+  const pending = deferredResponse()
+  const { mount } = frontendFixture(t, twoSites(), url => {
+    if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: false } })
+    return url.endsWith('hours=48') ? pending.promise : Response.json([])
+  })
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  notifyAuthChanged(bases[1], true)
+  page.setTimeRange(48)
+  assert.equal(page.historyPending, true)
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+  notifyAuthChanged(bases[1], true)
+  assert.equal(page.isAuthorized(), true)
+  pending.resolve(Response.json([{ timestamp: Date.now(), cpu: 88 }]))
+  await nextTurn()
+  assert.equal(page.historyPending, false)
+  assert.deepEqual(page.historyRows, [])
+  assert.equal(page.displayedHours, 0.167)
+  assert.equal(page.historyLoaded, true)
+  assert.match(await renderComponent('views/ServerDetail', {}, page, { route: page.route }), /class="detail-ranges"/)
+})
+
+for (const guest of [false, true]) {
+  test(`${guest ? '访客登录后' : '已授权详情'}当前 48 小时请求返回 401，撤权清理后仍提示登录`, async t => {
+    const { mount, requests, route } = frontendFixture(t, twoSites(), url => {
+      if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: !guest } })
+      return url.endsWith('hours=48') ? new Response(null, { status: 401 }) : Response.json([])
+    })
+    await mount('App')
+    const page = await mount('views/ServerDetail')
+    if (guest) {
+      const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+      syncEvent(1)
+      notifyAuthChanged(bases[1], true)
+    }
+    page.setTimeRange(48)
+    await nextTurn()
+    assert.equal(requests.length, 3)
+    assert.equal(page.showLoginModal, true)
+    assert.equal(page.historyPending, false)
+    assert.equal(page.currentHours, 0.167)
+    if (guest) {
+      assert.equal(page.historyLoaded, true)
+      assert.equal(page.server.id, 'node')
+      assert.match(await renderComponent('views/ServerDetail', {}, page, { route }), /class="detail-ranges"/)
+    } else assert.equal(page.server, null)
+  })
+}
+
+test('48 小时请求的 401 撤权通知后已开始新查询，旧错误不能弹窗或改回时间范围', async t => {
+  const { mount, requests } = frontendFixture(t, twoSites(), url => {
+    if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: false } })
+    return url.endsWith('hours=48') ? new Response(null, { status: 401 }) : Response.json([])
+  })
+  const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  notifyAuthChanged(bases[1], true)
+  window.addEventListener('cfsm-auth-changed', () => page.setTimeRange(1), { once: true })
+  page.setTimeRange(48)
+  await nextTurn()
+  assert.equal(requests.at(-1).url, bases[1] + '/api/history/all?id=node&hours=1')
+  assert.equal(page.showLoginModal, false)
+  assert.equal(page.currentHours, 1)
+  assert.equal(page.displayedHours, 1)
+})
+
+for (const status of [401, 403]) {
+  test(`访客登录后切换会话，旧 48 小时请求的 ${status} 不弹窗也不刷新验证`, async t => {
+    const pending = deferredResponse()
+    let attempts = 0
+    const retryRows = [{ timestamp: Date.now(), cpu: 42 }]
+    const config = twoSites()
+    config.site_configs[1].turnstile_enabled = true
+    const { mount, reload } = frontendFixture(t, config, url => {
+      if (url.includes('/api/server?')) return Response.json({ id: 'node', sysConfig: { authorization: false } })
+      if (url.endsWith('hours=48') && ++attempts > 1) return Response.json(retryRows)
+      return url.endsWith('hours=48') ? pending.promise : Response.json([])
+    })
+    const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const page = await mount('views/ServerDetail')
+    syncEvent(1)
+    notifyAuthChanged(bases[1], true)
+    page.setTimeRange(48)
+    assert.equal(page.historyPending, true)
+    syncEvent(1)
+    notifyAuthChanged(bases[1], true)
+    pending.resolve(new Response(null, { status }))
+    await nextTurn()
+    assert.equal(page.isAuthorized(), true)
+    assert.equal(page.showLoginModal, false)
+    assert.equal(reload.mock.callCount(), 0)
+    assert.equal(page.historyVerificationFailed, false)
+    assert.equal(page.historyPending, false)
+    assert.equal(page.currentHours, 0.167)
+    assert.equal(page.displayedHours, 0.167)
+    assert.equal(page.isRealtimeHistoryRange(), true)
+    page.setTimeRange(48)
+    assert.equal(attempts, 2)
+    await nextTurn()
+    assert.equal(page.displayedHours, 48)
+    assert.deepEqual(page.historyRows, retryRows)
+  })
+}
+
+test('访客详情迟到时保留新登录会话的 48 小时历史，不补发实时查询', async t => {
+  const pending = deferredResponse()
+  const guest = { id: 'node', name: 'public-b', sysConfig: { authorization: false } }
+  const history = [{ timestamp: Date.now() - 36 * 3600000, cpu: 88 }]
+  const { mount, requests, sockets, visibility } = frontendFixture(t, twoSites(), (url, count) => {
+    if (url.includes('/api/server?')) return count === 1 ? Response.json(guest) : pending.promise
+    return Response.json(url.endsWith('hours=48') ? history : [])
+  })
+  const { notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  visibility(true)
+  visibility(false)
+  syncEvent(1)
+  notifyAuthChanged(bases[1], true)
+  page.setTimeRange(48)
+  await nextTurn()
+  assert.deepEqual(page.historyRows, history)
+  pending.resolve(Response.json(guest))
+  await nextTurn()
+  assert.equal(page.isAuthorized(), true)
+  assert.equal(page.currentHours, 48)
+  assert.equal(page.displayedHours, 48)
+  assert.deepEqual(page.historyRows, history)
+  assert.equal(requests.length, 4)
+  assert.equal(sockets.length, 2)
+  assert.ok(!sockets[1].closed)
+})
+
+for (const confirmation of ['抽屉复核', '直接通知']) {
+  test(`已授权详情重新登录并经${confirmation}确认后，旧访客响应不能清除新会话的历史和连接`, async t => {
+    const pending = deferredResponse()
+    const history = [{ timestamp: Date.now() - 36 * 3600000, cpu: 80 }]
+    const config = twoSites()
+    let authorized = true
+    const { mount, visibility, requests, sockets } = frontendFixture(t, config, (url, count) => {
+      if (count === 1) return Response.json({ id: 'node', name: 'hidden-b', sysConfig: { authorization: true } })
+      if (url.endsWith('/api/config')) return Response.json({ authorization: authorized })
+      if (url.includes('/history/')) return Response.json(url.endsWith('hours=48') ? history : [])
+      return pending.promise
+    })
+    const { getAuthVersion, getLastAuthSeq, getLastAuthorization, notifyAuthChanged } =
+      await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const drawer = confirmation === '抽屉复核' ? await mount(drawerPath, { apiIndex: 1 }) : null
+    const page = await mount('views/ServerDetail')
+    const version = getAuthVersion(bases[1])
+    visibility(true)
+    visibility(false)
+    assert.equal(page.resyncing, true)
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+    assert.equal(getAuthVersion(bases[1]), version + 1)
+    assert.equal(getLastAuthSeq(bases[1]), 0)
+    assert.equal(page.hasStaleAuthorizedDetail(), true)
+    if (drawer) {
+      await nextTurn()
+      assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+      assert.ok(getLastAuthSeq(bases[1]) > 0)
+      assert.equal(getLastAuthorization(bases[1]), true)
+      assert.equal(page.hasConfirmedCurrentAuth(), true)
+      assert.equal(drawer.admin, true)
+    } else {
+      notifyAuthChanged(bases[1], true)
+      assert.equal(page.detailAuthVersion, version + 1)
+    }
+    page.setTimeRange(48)
+    await nextTurn()
+    assert.deepEqual(page.historyRows, history)
+    assert.equal(page.hasStaleAuthorizedDetail(), false)
+    const count = requests.length
+    pending.resolve(Response.json({ id: 'node', name: 'public-b', sysConfig: { authorization: false } }))
+    await nextTurn()
+    assert.equal(requests.length, count)
+    assert.equal(page.server.name, 'hidden-b')
+    assert.equal(page.config.authorization, true)
+    assert.equal(page.loadFailed, false)
+    assert.equal(page.displayedHours, 48)
+    assert.deepEqual(page.historyRows, history)
+    assert.equal(sockets.length, 2)
+    assert.ok(sockets[0].closed && !sockets[1].closed)
+    authorized = false
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    assert.equal(getLastAuthSeq(bases[1]), 0)
+    assert.equal(getLastAuthorization(bases[1]), false)
+    assert.equal(page.hasConfirmedCurrentAuth(), false)
+    assert.equal(page.server, null)
+    assert.deepEqual(page.historyRows, [])
+    assert.equal(page.historyLoaded, false)
+    assert.ok(sockets[1].closed)
+  })
+}
+
+test('跨标签页登录期间返回的访客列表和公开详情仍然可用', async t => {
+  const pending = deferredResponse()
+  const { mount } = frontendFixture(t, twoSites(), async url => {
+    if (url.startsWith(bases[0])) return Response.json({ servers: [] })
+    await pending.promise
+    const node = { id: 'public-b' }
+    return Response.json({ ...(url.includes('/api/server?') ? node : { servers: [node] }), sysConfig: { authorization: false } })
+  })
+  const { fetchServersAll, fetchServersAllWithProgress, fetchServerDetail } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const plain = fetchServersAll()
+  const progressive = fetchServersAllWithProgress(() => {})
+  const detail = fetchServerDetail('public-b', 1)
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'login' }))
+  pending.resolve()
+  assert.equal((await plain).servers[0].id, 'public-b')
+  assert.equal((await progressive).servers[0].id, 'public-b')
+  assert.equal((await detail).id, 'public-b')
+})
+
+test('详情路由拒绝越界或混合索引，切换 id 或站点会生成不同组件键', async t => {
+  const config = twoSites()
+  const { mount, route, requests } = frontendFixture(t, config)
+  route.query.apiIndex = '2'
+  const page = await mount('views/ServerDetail')
+  assert.equal(page.loadFailed, true)
+  assert.equal(requests.length, 0)
+  for (const invalid of ['2', '-1', '1x', '0.3', '', null, ['0', '1']]) {
+    route.query.apiIndex = invalid
+    assert.equal(page.apiIndex, -1)
+    assert.equal(page.getInjectedRuntimeConfig(), null)
+  }
+  const html = await renderComponent('views/ServerDetail', {}, page, { appConfig: config, route })
+  assert.doesNotMatch(html, /theme-config-btn/)
+  const source = readFileSync(new URL('../src/frontend/App.vue', import.meta.url), 'utf8')
+  const renderRoute = compile(source.match(/<component :is="Component"[^]*?\/>/)[0])
+  route.name = 'Server'
+  const key = () => renderRoute({ route, Component: {} }, []).key
+  delete route.query.apiIndex
+  assert.equal(page.apiIndex, 0)
+  const first = key()
+  route.params.id = 'other'
+  const next = key()
+  assert.notEqual(first, next)
+  route.query.apiIndex = '1'
+  assert.notEqual(next, key())
+  assert.equal(page.apiIndex, 1)
+  assert.equal(page.getInjectedRuntimeConfig(), config.site_configs[1])
+})
+
+test('访客可在首页和详情从独立语言按钮切换七种语言，选择、Escape 和外部点击均收起菜单', async t => {
+  const config = { authorization: false }
+  const { mount, requests, unmount, events } = frontendFixture(t, config)
+  const { LANGUAGES } = await vite.ssrLoadModule('/src/frontend/utils/i18n.js')
+  const picker = compile(navbarSource.match(/<div ref="langPicker"[^]*?<\/div>\s*<\/div>/)[0])
+  const listeners = () => [getEventListeners(document, 'click'), getEventListeners(document, 'focusin'), getEventListeners(events, 'keydown')]
+  assert.equal(LANGUAGES.length, 7)
+  try {
+    for (const mode of ['dashboard', 'detail']) {
+      const before = listeners()
+      const navbar = await mount(navbarPath, { mode })
+      assert.deepEqual(listeners().map(group => group.length), before.map(group => group.length + 1))
+      const items = LANGUAGES.map(lang => ({ ...lang, focus() { document.activeElement = this } }))
+      const trigger = { focus: t.mock.fn(() => { document.activeElement = trigger }) }
+      navbar.langTrigger = trigger
+      navbar.langPicker = {
+        querySelector: () => items.find(item => item.code === navbar.currentLang),
+        querySelectorAll: () => items,
+        contains: target => items.includes(target) || target === trigger
+      }
+      const render = () => renderComponent(navbarPath, { mode }, navbar, { appConfig: config })
+      const html = await render()
+      assert.match(html, /navbar-lang-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"/)
+      assert.doesNotMatch(html, /theme-config-btn|<select\b|role="menu"/)
+      const keydown = (node, key) => {
+        const event = Object.assign(new Event('keydown', { cancelable: true }), { key })
+        const handlers = [node.props.onKeydown].flat()
+        for (const handler of handlers) handler(event)
+        assert.equal(event.defaultPrevented, true)
+      }
+      keydown(picker(navbar, []).children[0], 'ArrowDown')
+      await nextTurn()
+      const active = items.findIndex(item => item.code === navbar.currentLang)
+      assert.equal(document.activeElement, items[active])
+      const popup = picker(navbar, []).children[1]
+      keydown(popup, 'ArrowDown')
+      assert.equal(document.activeElement, items[(active + 1) % items.length])
+      keydown(popup, 'ArrowUp')
+      assert.equal(document.activeElement, items[active])
+      items[0].focus()
+      keydown(popup, 'ArrowUp')
+      assert.equal(document.activeElement, items.at(-1))
+      keydown(popup, 'ArrowDown')
+      assert.equal(document.activeElement, items[0])
+      const menu = await render()
+      assert.match(menu, /aria-expanded="true"/)
+      assert.match(menu, /role="menu"/)
+      assert.doesNotMatch(menu, /<select\b/)
+      assert.equal(menu.match(/role="menuitemradio"/g).length, 7)
+      assert.equal(menu.match(/aria-checked="true"/g).length, 1)
+      for (const lang of LANGUAGES) assert.ok(menu.includes(lang.nativeLabel))
+      const code = mode === 'dashboard' ? 'zh' : 'en'
+      const switching = popup.children[0].children.find(item => item.props.lang === code).props.onClick()
+      assert.equal(navbar.langSwitching, true)
+      await navbar.selectLanguage('es')
+      await switching
+      assert.equal(navbar.currentLang, code)
+      assert.equal(storage.get('language_preference'), code)
+      assert.equal(navbar.langMenuOpen, false)
+      await nextTurn()
+      assert.equal(document.activeElement, trigger)
+      assert.equal(trigger.focus.mock.callCount(), 1)
+      navbar.toggleLangMenu()
+      await nextTurn()
+      window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }))
+      await nextTurn()
+      assert.equal(navbar.langMenuOpen, false)
+      assert.equal(document.activeElement, trigger)
+      assert.equal(trigger.focus.mock.callCount(), 2)
+      await navbar.openLangMenu()
+      const focusStates = []
+      trigger.focus.mock.mockImplementation(() => {
+        focusStates.push(navbar.langSwitching)
+        if (!navbar.langSwitching) document.activeElement = trigger
+      })
+      const pending = navbar.selectLanguage(code === 'en' ? 'zh' : 'en')
+      assert.equal(navbar.langSwitching, true)
+      window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }))
+      assert.equal(navbar.langMenuOpen, false)
+      await pending
+      assert.deepEqual(focusStates, [false])
+      assert.equal(document.activeElement, trigger)
+      assert.equal(trigger.focus.mock.callCount(), 3)
+      navbar.toggleLangMenu()
+      document.dispatchEvent(new Event('click'))
+      assert.equal(navbar.langMenuOpen, false)
+      unmount(navbar)
+      assert.deepEqual(listeners(), before)
+    }
+    assert.equal(requests.length, 0)
+  } finally {
+    await setLanguage('en')
+  }
+})
+
+test('跨标签页复核未完成时收到同站 401，旧配置不能重新打开权限', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount } = frontendFixture(t, config, url => url.endsWith('/api/config')
+    ? pending.promise : new Response(null, { status: 401 }))
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  syncEvent(1)
+  await drawer.save()
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, false)
+  pending.resolve(Response.json({ authorization: true, theme_options: { accent_color: 'blue' } }))
+  await nextTurn()
+  assert.equal(drawer.admin, false)
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'rose')
+  assert.equal(config.site_configs[0].authorization, true)
+})
+
+test('登录后后台只显示服务器、设置和数据库管理三个标签及面板', async t => {
+  const { mount } = frontendFixture(t, {}, () => Response.json({ turnstile_enabled: false, turnstile_login_enabled: false }))
+  document.querySelector = () => null
+  const path = 'views/admin/index'
+  const admin = await mount(path)
+  admin.isLoggedIn = true
+
+  try {
+    for (const lang of ['en', 'zh']) {
+      assert.equal(await setLanguage(lang), true)
+      const html = await renderComponent(path, {}, admin, { route: { path: '/admin' } })
+      const tabs = html.match(/<div class="tabs">([^]*?)<\/div>/)?.[1]
+      assert.ok(tabs)
+      const buttons = [...tabs.matchAll(/<button\b([^>]*)>([^]*?)<\/button>/g)]
+      assert.deepEqual(buttons.map(m => m[2].trim()), [admin.trans.servers, admin.trans.settings, admin.trans.dbManagement])
+      for (const [, attrs] of buttons) assert.match(attrs, /class="[^"]*\btab-btn\b/)
+      assert.doesNotMatch(tabs, /themeStore|主题商店|Theme Store|donation|捐赠支持|Support/)
+      assert.deepEqual([...html.matchAll(/id="tab-([^"]+)"/g)].map(m => m[1]), ['servers', 'settings', 'database'])
+    }
+  } finally {
+    await setLanguage('en')
+  }
+
+  for (const panel of ['ThemeStorePanel.vue', 'DonationPanel.vue']) {
+    assert.equal(existsSync(new URL('../src/frontend/views/admin/components/' + panel, import.meta.url)), false, panel)
+  }
 })
 
 test('后台单台、批量、安装命令均默认 30 秒，显式配置优先', async t => {
@@ -946,8 +2542,8 @@ test('后台离线通知选项包含 1/2/3 分钟，站点和节点设置一致�
   }
 })
 
-test('多站各自订阅、限时，隐藏价格不查汇率，访客偏好保存后即时生效', async t => {
-  const { mount, requests, sockets, visibility } = frontendFixture(t, {
+test('多站各自订阅、限时，隐藏价格不查汇率，未登录隐藏设置抽屉且导航栏切换即时生效', async t => {
+  const { mount, unmount, requests, sockets, visibility } = frontendFixture(t, {
     site_configs: [{ frontend_ws_timeout_minutes: 0 }, { frontend_ws_timeout_minutes: '2' }],
     frontend_ws_timeout_minutes: 5, display_mode: 'table'
   }, url => Response.json({
@@ -966,21 +2562,42 @@ test('多站各自订阅、限时，隐藏价格不查汇率，访客偏好保�
   assert.equal(timer.mock.calls[0].arguments[1], 120000)
   timer.mock.restore()
   const drawer = await mount('components/ThemeConfigDrawer')
+  assert.equal(drawer.admin, false)
   await drawer.showDrawer()
-  drawer.draft.desktop_default_view = 'compact'
-  drawer.draft.default_currency = 'USD'
-  await drawer.save()
+  assert.equal(drawer.open, false)
+  assert.equal(page.sysConfig.show_price, false)
+  assert.equal(requests.length, 2)
+  // 从首页模板取得真实 props 和事件监听器，再触发导航栏模板中的按钮。
+  page.sysConfig.show_price = true
+  const binding = compile(dashboardSource.match(/<GlassNavbar\b[^]*?\/>/)[0])
+  let props
+  const parent = createSSRApp({ render() { props = binding(page, []).props; return null } })
+  parent.component('GlassNavbar', {})
+  await renderToString(parent)
+  const navbar = await mount(navbarPath, props)
+  const renderTools = compile(navbarSource.match(/<div v-if="mode === 'dashboard'"[^]*?<\/button>\s*<\/div>\s*<button[^]*?<\/div>/)[0])
+  const tools = renderTools({ ...navbar, ...navbar.props }, [])
+  const [views, currency] = tools.children
+  views.children[0].children[1].props.onClick()
+  currency.props.onClick()
   assert.equal(page.currentView, 'compact')
   assert.equal(page.financeCurrency, 'USD')
+  assert.equal(storage.get('monitor_preferred_view'), 'compact')
+  assert.equal(storage.get('cfsm_finance_currency_v1'), 'USD')
   visibility(true)
   assert.ok(sockets.every(socket => socket.closed))
   assert.deepEqual(requests.map(r => r.url), bases.map(base => base + '/api/servers'))
+  unmount(navbar)
+  unmount(page)
+  const restored = await mount('views/Dashboard')
+  assert.equal(restored.currentView, 'compact')
+  assert.equal(restored.financeCurrency, 'USD')
 })
 
 test('详情抽屉只读写选中站点，站点零同步全局配置', async t => {
   const config = { theme_options: { accent_color: 'blue' }, site_configs: [
-    { theme_options: { accent_color: 'blue' } },
-    { theme_options: { accent_color: 'rose', plugin: { version: 2 } } }
+    { authorization: true, theme_options: { accent_color: 'blue' } },
+    { authorization: true, theme_options: { accent_color: 'rose', plugin: { version: 2 } } }
   ] }
   const { mount, requests } = frontendFixture(t, config, () => Response.json({ success: true }))
   storage.set('jwt_token', 'test')
@@ -1042,7 +2659,9 @@ test('详情首次 503 后恢复可见只重试一次，WS 不写回历史，后
 test('历史和保存连续 403 共享 Turnstile 刷新保护，冷却期间明确报错', async t => {
   let time = Date.now()
   t.mock.method(Date, 'now', () => time)
-  const { mount, reload } = frontendFixture(t, { turnstile_enabled: true, site_configs: [{}, {}] }, url =>
+  const { mount, reload } = frontendFixture(t, { turnstile_enabled: true, site_configs: [
+    {}, { authorization: true, turnstile_enabled: 'true' }
+  ] }, url =>
     url.includes('/api/server?') ? Response.json({ id: 'node' }) : new Response(null, { status: 403 }))
   storage.set('turnstile_token', 'expired')
   storage.set('turnstile_verified', 'expired')
@@ -1063,6 +2682,2218 @@ test('历史和保存连续 403 共享 Turnstile 刷新保护，冷却期间明�
   time += 1
   await drawer.save()
   assert.equal(reload.mock.callCount(), 2)
+})
+
+const startupConfig = async (hash, sites = bases) => {
+  window.location.hash = hash
+  document.querySelector = selector => selector === 'meta[name="apiBase"]' ? { content: sites.join(',') } : null
+  const { initApp } = await vite.ssrLoadModule('/src/frontend/main.js')
+  return initApp()
+}
+
+test('启动配置读取失败时单站、多站和后台入口均拒绝过期 JWT，站点零与聚合对象相互独立', async t => {
+  const { mount, requests, unmount } = frontendFixture(t, null, () => new Response(null, { status: 503 }))
+  storage.set(siteATokenKey, 'expired')
+  for (const [hash, sites] of [['#/', bases.slice(0, 1)], ['#/', bases], ['#/admin', bases], ['#/admin?apiIndex=1', bases]]) {
+    const config = await startupConfig(hash, sites)
+    const apiIndex = hash.endsWith('=1') ? 1 : 0
+    assert.equal(config.authorization, false)
+    if (hash === '#/' && sites.length === 2) assert.deepEqual(config.site_configs, [null, null])
+    if (hash.includes('admin')) {
+      assert.notEqual(config.site_configs[apiIndex], config)
+      assert.equal(config.site_configs[apiIndex].authorization, false)
+      assert.equal(config.site_configs[apiIndex].config_unavailable, true)
+      assert.equal(config.site_configs[1 - apiIndex], null)
+      assert.equal(requests.at(-1).url, bases[apiIndex] + '/api/config')
+    }
+    const drawer = await mount(drawerPath, { apiIndex }, config)
+    assert.equal(drawer.admin, false)
+    await drawer.showDrawer()
+    await drawer.save()
+    assert.equal(drawer.open, false)
+    assert.equal(drawer.saved, false)
+    unmount(drawer)
+  }
+  assert.equal(requests.length, 5)
+  assert.ok(requests.every(request => request.url.endsWith('/api/config')))
+})
+
+const adminConfig = (authorized, accent) => ({
+  authorization: authorized, theme_options: { accent_color: accent },
+  turnstile_enabled: 'false', turnstile_login_enabled: false, last_agent_version: 'v1.0'
+})
+
+for (const [entryIndex, authenticated] of [[0, false], [0, true], [1, false], [1, true]]) {
+  test(`${entryIndex ? '直接进入' : '从站点零进入'}后台站点 1（${authenticated ? '已有 Cookie' : '密码登录'}）只同步该站配置，不沿用站点零主题`, async t => {
+    let loggedIn = authenticated
+    const { mount, requests } = frontendFixture(t, null, (url, count, { body }) => {
+      if (url.endsWith('/api/config')) return Response.json(url.startsWith(bases[0])
+        ? adminConfig(false, 'blue') : adminConfig(loggedIn, loggedIn ? 'rose' : 'amber'))
+      if (body.action === 'login') {
+        loggedIn = true
+        return Response.json({ success: true, token: 'site-b' })
+      }
+      return Response.json({ success: true, servers: [], settings: {} })
+    })
+    const config = await startupConfig('#/admin?apiIndex=' + entryIndex)
+    const startupAccent = entryIndex === 0 ? 'blue' : authenticated ? 'rose' : 'amber'
+    assert.notEqual(config.site_configs[entryIndex], config)
+    assert.equal(config.site_configs[entryIndex].theme_options.accent_color, startupAccent)
+    assert.equal(config.site_configs[1 - entryIndex], null)
+    const site0 = structuredClone(config.site_configs[0])
+    await mount('App', {}, config)
+    const admin = await mount(adminPath, {}, config)
+    assert.equal(admin.selectedApiIndex, 1)
+    assert.equal(admin.isLoggedIn, authenticated)
+    if (!authenticated) {
+      assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+      assert.equal(requests.length, 2)
+      admin.loginForm.username = 'admin'
+      admin.loginForm.password = 'correct'
+      await admin.handleLogin()
+      assert.equal(storage.get(siteBTokenKey), 'site-b')
+      assert.equal(storage.has('jwt_token'), false)
+      assert.equal(storage.has(siteATokenKey), false)
+      assert.equal(JSON.parse(storage.get('cfsm_auth_sync')).baseUrl, bases[1])
+      assert.ok(storage.get('cfsm_auth_sync'))
+    }
+    assert.equal(admin.isLoggedIn, true)
+    assert.deepEqual(config.site_configs[0], site0)
+    if (entryIndex === 0) assert.equal(config.site_configs[0].authorization, false)
+    else assert.equal(config.site_configs[0], null)
+    assert.equal(config.authorization, true)
+    assert.equal(config.site_configs[1].authorization, true)
+    assert.equal(config.site_configs[1].turnstile_enabled, false)
+    assert.equal(config.site_configs[1].theme_options.accent_color, 'rose')
+    assert.equal(config.theme_options.accent_color, startupAccent)
+    assert.doesNotThrow(() => JSON.stringify(config))
+    assert.equal(requests[0].url, bases[entryIndex] + '/api/config')
+    assert.ok(requests.slice(1).every(request => request.url.startsWith(bases[1])))
+    assert.equal(requests.filter(request => request.url.endsWith('/api/config')).length, authenticated ? 2 : 3)
+    const drawer = await mount(drawerPath, { apiIndex: 1 }, config)
+    await drawer.showDrawer()
+    assert.equal(drawer.draft.accent_color, 'rose')
+    const before = storage.get('cfsm_auth_sync')
+    config.site_configs[0] ??= adminConfig(false, 'blue')
+    config.site_configs[0].authorization = true
+    await admin.logout()
+    assert.equal(requests.at(-1).url, bases[1] + '/admin/api')
+    assert.equal(requests.at(-1).body.action, 'logout')
+    assert.equal(config.site_configs[1].authorization, false)
+    assert.equal(config.site_configs[0].authorization, true)
+    assert.equal(config.authorization, true)
+    assert.equal(drawer.open, false)
+    assert.equal(storage.has('jwt_token'), false)
+    assert.equal(storage.has(siteATokenKey), false)
+    assert.equal(storage.has(siteBTokenKey), false)
+    assert.ok(storage.get('cfsm_auth_sync'))
+    assert.notEqual(storage.get('cfsm_auth_sync'), before)
+    assert.equal(window.location.href, '/')
+  })
+}
+
+test('后台切站使用当前站点授权，登录页和已登录页都重新读取配置，旧登录与退出不能跨站写入', async t => {
+  const config = twoSites()
+  const password = deferredResponse()
+  const logout = deferredResponse()
+  const { mount, route, router, requests } = frontendFixture(t, config, (url, count, { body }) => {
+    if (url.endsWith('/api/config')) return Response.json(url.startsWith(bases[0])
+      ? adminConfig(true, 'blue') : adminConfig(false, 'amber'))
+    if (body.action === 'login') return password.promise
+    if (body.action === 'logout') return logout.promise
+    return Response.json({ success: true, servers: [], settings: {} })
+  })
+  await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.checkLoginStatus(), false)
+  assert.equal(config.authorization, true)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+  const loggingIn = admin.handleLogin()
+  assert.equal(requests.at(-1).url, bases[1] + '/admin/api')
+  await admin.handleApiIndexChange(0)
+  assert.equal(router.replace.mock.callCount(), 1)
+  assert.equal(route.query.apiIndex, '0')
+  assert.equal(admin.isLoggedIn, true)
+  password.resolve(Response.json({ success: true, token: 'stale-login' }))
+  await loggingIn
+  assert.equal(storage.has('jwt_token'), false)
+  assert.equal(storage.has(siteATokenKey), false)
+  assert.equal(storage.has(siteBTokenKey), false)
+  assert.equal(config.site_configs[1].authorization, false)
+  const loggingOut = admin.logout()
+  assert.equal(requests.at(-1).url, bases[0] + '/admin/api')
+  route.query.apiIndex = '1'
+  await nextTurn()
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.selectedApiIndex, 1)
+  assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+  storage.set(siteATokenKey, 'new-session')
+  logout.resolve(new Response(null, { status: 401 }))
+  await loggingOut
+  assert.equal(storage.get(siteATokenKey), 'new-session')
+  assert.equal(window.location.href, undefined)
+  assert.equal(config.site_configs[0].authorization, true)
+  assert.equal(config.site_configs[1].authorization, false)
+})
+
+test('列表和详情的授权标志都不能填充空配置槽，读取完整配置后才允许保留第三方字段保存', async t => {
+  const config = twoSites()
+  config.site_configs[1] = null
+  const { mount, requests } = frontendFixture(t, config, url => {
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(true, 'rose'), theme_options: { accent_color: 'rose', extension: { profile: 'private' } }
+    })
+    if (url.endsWith('/api/theme_options')) return Response.json({ success: true })
+    return Response.json({ servers: [], sysConfig: { authorization: true } })
+  })
+  const { fetchServersAll, fetchServersAllWithProgress, fetchServerDetail } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  for (const load of [fetchServersAll, () => fetchServersAllWithProgress(() => {}), () => fetchServerDetail('node', 1)]) {
+    await load()
+    assert.equal(config.site_configs[1], null)
+    assert.equal(drawer.admin, false)
+    assert.doesNotMatch(await renderComponent(navbarPath, { apiIndex: 1 }, null, { appConfig: config }), /theme-config-btn/)
+    await drawer.showDrawer()
+    await drawer.save()
+    assert.equal(drawer.open, false)
+    assert.equal(drawer.saved, false)
+  }
+  assert.equal(requests.length, 5)
+  assert.ok(requests.every(r => r.method === 'GET'))
+  syncEvent(1)
+  await nextTurn()
+  assert.equal(drawer.admin, true)
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'rose')
+  await drawer.save()
+  assert.deepEqual(requests.at(-1).body.theme_options.extension, { profile: 'private' })
+})
+
+for (const endpoint of ['列表', '渐进列表', '详情']) {
+  test(`保存 401 推进目标站版本，迟到的${endpoint}响应不能恢复授权或清除提示`, async t => {
+    const config = twoSites()
+    const pending = deferredResponse()
+    const { mount } = frontendFixture(t, config, url => {
+      if (url.endsWith('/api/theme_options')) return new Response(null, { status: 401 })
+      if (url.startsWith(bases[0])) return Response.json({ sysConfig: { authorization: true } })
+      return pending.promise
+    })
+    const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    const { fetchServersAll, fetchServersAllWithProgress, fetchServerDetail } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+    await mount('App')
+    const drawer = await mount(drawerPath, { apiIndex: 1 })
+    const before = bases.map(base => getAuthVersion(base))
+    const oldResponse = endpoint === '详情' ? fetchServerDetail('node', 1)
+      : endpoint === '列表' ? fetchServersAll() : fetchServersAllWithProgress(() => {})
+    const events = []
+    window.addEventListener('cfsm-auth-changed', e => {
+      if (e.detail.baseUrl === bases[1]) events.push(e.detail)
+    })
+    await drawer.showDrawer()
+    await drawer.save()
+    assert.equal(drawer.loginRequired, true)
+    assert.equal(getAuthVersion(bases[0]), before[0])
+    assert.equal(getAuthVersion(bases[1]), before[1] + 1)
+    pending.resolve(Response.json({ sysConfig: { authorization: true } }))
+    await oldResponse
+    assert.deepEqual(events, [{ baseUrl: bases[1], authorized: false, authVersion: before[1] + 1 }])
+    window.dispatchEvent(new CustomEvent('cfsm-auth-changed', {
+      detail: { baseUrl: bases[1], authorized: true, authVersion: before[1] }
+    }))
+    assert.equal(config.site_configs[0].authorization, true)
+    assert.equal(config.site_configs[1].authorization, false)
+    assert.equal(drawer.admin, false)
+    assert.equal(drawer.open, false)
+    assert.equal(drawer.loginRequired, true)
+    const ctx = {}
+    await renderComponent(drawerPath, { apiIndex: 1 }, drawer, ctx)
+    assert.equal(ctx.teleports.body.match(/role="alert"/g).length, 1)
+  })
+}
+
+test('跨标签页复核先发后到，不能把已保存的主题覆盖回旧值', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount, requests } = frontendFixture(t, config, url => url.endsWith('/api/config')
+    ? pending.promise : Response.json({ success: true }))
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  syncEvent(1)
+  drawer.draft.accent_color = 'amber'
+  await drawer.save()
+  assert.equal(drawer.saved, true)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+  pending.resolve(Response.json(adminConfig(true, 'rose')))
+  await nextTurn()
+  assert.deepEqual(requests.map(r => r.url), [bases[1] + '/api/config', bases[1] + '/api/theme_options'])
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'amber')
+})
+
+test('多站重排后 HTTP、WebSocket 与存储事件仍按地址绑定 JWT，只有同源单站使用旧键', async t => {
+  const { requests, sockets } = frontendFixture(t, {}, (url, count, { body }) =>
+    Response.json(body?.action === 'login' ? { success: true, token: 'token-a' } : {}))
+  const { initConfig } = await vite.ssrLoadModule('/src/frontend/utils/config.js')
+  const { http, authStorageChange, getJwtToken } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const { createLiveSocket, login } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const configure = async sites => {
+    document.querySelector = selector => selector === 'meta[name="apiBase"]' ? { content: sites.join(',') } : null
+    await initConfig()
+  }
+  const origin = window.location.origin
+  storage.set('jwt_token', 'legacy')
+  try {
+    await configure([bases[0] + '///', bases[1]])
+    await login('admin', 'password', '', 0)
+    assert.equal(requests[0].headers.Authorization, undefined)
+    assert.equal(storage.get(siteATokenKey), 'token-a')
+    assert.equal(storage.get('jwt_token'), 'legacy')
+    await configure([bases[1], bases[0]])
+    await http.getAll('/api/config')
+    assert.deepEqual(requests.slice(1).map(r => [r.url, r.headers.Authorization]), [
+      [bases[1] + '/api/config', undefined], [bases[0] + '/api/config', 'Bearer token-a']
+    ])
+    const connections = [0, 1].map(index => createLiveSocket('all', {}, index))
+    assert.deepEqual(sockets.map(({ url }) => [new URL(url).host, new URL(url).searchParams.get('token')]),
+      [['b.example', null], ['a.example', 'token-a']])
+    connections.forEach(socket => socket.close())
+    assert.equal(authStorageChange({ key: 'jwt_token' }), undefined)
+    assert.deepEqual(authStorageChange({ key: siteATokenKey }), { baseUrl: bases[0], revoked: true })
+    await configure([bases[1]])
+    assert.equal(getJwtToken(bases[1]), '')
+    assert.equal(authStorageChange({ key: 'jwt_token' }), undefined)
+    await configure([origin, bases[0]])
+    assert.equal(getJwtToken(origin), '')
+    await configure([])
+    assert.equal(getJwtToken(origin), 'legacy')
+    assert.deepEqual(authStorageChange({ key: 'jwt_token' }), { baseUrl: origin, revoked: true })
+    await http.get('/api/config')
+    assert.equal(requests.at(-1).headers.Authorization, 'Bearer legacy')
+  } finally {
+    await configure(bases)
+  }
+})
+
+test('JWT、HTTP、WebSocket 和跨标签页版本仅作用于对应站点，清空存储才同时失效', async t => {
+  const config = twoSites()
+  const { mount, requests, sockets } = frontendFixture(t, config, (url, count, { body }) =>
+    body?.action === 'login' ? Response.json({ success: true, token: 'site-b' }) : Response.json({}))
+  const { http, getAuthVersion, getJwtToken } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const { createLiveSocket, login, logout } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  storage.set(siteATokenKey, 'site-a')
+  const tokens = () => bases.map(base => getJwtToken(base))
+  const versions = () => bases.map(base => getAuthVersion(base))
+  const initial = versions()
+  assert.deepEqual(tokens(), ['site-a', ''])
+  await login('b', 'password', '', 1)
+  assert.equal(requests[0].headers.Authorization, undefined)
+  assert.deepEqual(tokens(), ['site-a', 'site-b'])
+  assert.deepEqual(versions(), [initial[0], initial[1] + 1])
+  const sync = JSON.parse(storage.get('cfsm_auth_sync'))
+  assert.equal(sync.baseUrl, bases[1])
+  assert.equal(sync.action, 'login')
+  assert.equal(sync.v, initial[1] + 1)
+  assert.ok(sync.t > 0)
+  await http.getAll('/api/servers')
+  assert.deepEqual(requests.slice(1).map(r => r.headers.Authorization), ['Bearer site-a', 'Bearer site-b'])
+  const connections = [0, 1].map(index => createLiveSocket('all', {}, index))
+  assert.deepEqual(sockets.map(socket => new URL(socket.url).searchParams.get('token')), ['site-a', 'site-b'])
+  connections.forEach(socket => socket.close())
+  logout(bases[1])
+  assert.deepEqual(tokens(), ['site-a', ''])
+  const cookieSocket = createLiveSocket('all', {}, 1)
+  assert.equal(new URL(sockets.at(-1).url).searchParams.has('token'), false)
+  cookieSocket.close()
+  assert.equal(JSON.parse(storage.get('cfsm_auth_sync')).baseUrl, bases[1])
+  assert.equal(JSON.parse(storage.get('cfsm_auth_sync')).action, 'logout')
+  const [a, b] = versions()
+  syncEvent(1)
+  assert.deepEqual(versions(), [a, b + 1])
+  storageEvent(siteATokenKey)
+  assert.deepEqual(versions(), [a + 1, b + 1])
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [false, true])
+  storageEvent(null)
+  assert.deepEqual(versions(), [a + 2, b + 2])
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [false, false])
+  assert.equal(config.authorization, false)
+})
+
+test('站点 A 令牌不能覆盖 B 的拒绝结果，退出 B 的 Cookie 会话也不能清理 A 的令牌', async t => {
+  const config = twoSites()
+  let authorized = false
+  const { mount, requests } = frontendFixture(t, config, url => url.endsWith('/api/config')
+    ? Response.json(adminConfig(authorized, 'rose')) : Response.json({ settings: {}, servers: [] }))
+  await mount('App')
+  storage.set(siteATokenKey, 'site-a')
+  const admin = await mount(adminPath)
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.checkLoginStatus(1), false)
+  assert.deepEqual(requests.map(r => r.url), [bases[1] + '/api/config'])
+  storage.set(siteBTokenKey, 'stale-site-b')
+  assert.equal(admin.checkLoginStatus(1), false)
+  storage.delete(siteBTokenKey)
+  authorized = true
+  await admin.initAdmin()
+  assert.equal(admin.isLoggedIn, true)
+  assert.equal(admin.siteSettingsLoaded, true)
+  await admin.logout()
+  assert.equal(storage.get(siteATokenKey), 'site-a')
+  assert.equal(config.site_configs[0].authorization, true)
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(JSON.parse(storage.get('cfsm_auth_sync')).baseUrl, bases[1])
+  assert.ok(requests.every(r => r.url.startsWith(bases[1]) && !r.headers.Authorization && r.credentials === 'include'))
+})
+
+test('多站首页空配置槽不会继承首站四分钟的 WebSocket 超时，继续只补连已超时的站点', async t => {
+  const { mount, sockets, visibility } = frontendFixture(t, {
+    site_configs: [{ frontend_ws_timeout_minutes: 4 }, null], frontend_ws_timeout_minutes: 4
+  }, url => Response.json({ servers: [{ id: new URL(url).hostname }], sysConfig: { show_price: false } }))
+  const page = await mount('views/Dashboard')
+  assert.equal(sockets.length, 2)
+  const timer = t.mock.method(globalThis, 'setTimeout', () => ({}))
+  for (const socket of sockets) {
+    const before = timer.mock.callCount()
+    socket.dispatchEvent(new Event('open'))
+    assert.equal(timer.mock.callCount() - before, new URL(socket.url).hostname === 'a.example' ? 1 : 0)
+  }
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [240000])
+  const [a, b] = sockets
+  timer.mock.calls[0].arguments[0]()
+  assert.equal(page.showLiveTimeoutModal, true)
+  assert.equal(a.closed, true)
+  assert.ok(!b.closed)
+  const update = { serverId: 'b.example', samples: [{ ts: Date.now(), data: { cpu: 42 } }] }
+  b.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'batchUpdate', updates: [update] }) }))
+  assert.equal(page.playbackBuffers.get('1:b.example').samples[0].data.cpu, 42)
+  page.continueLiveConnection()
+  assert.equal(page.showLiveTimeoutModal, false)
+  assert.equal(sockets.length, 3)
+  assert.equal(sockets[2].url, a.url)
+  assert.ok(!b.closed)
+  sockets[2].dispatchEvent(new Event('open'))
+  timer.mock.calls[1].arguments[0]()
+  assert.equal(page.showLiveTimeoutModal, true)
+  assert.ok(!b.closed)
+  page.closeLiveConnection()
+  assert.ok(sockets.every(socket => socket.closed))
+  visibility(true)
+  visibility(false)
+  await nextTurn()
+  assert.equal(sockets.length, 3)
+  timer.mock.restore()
+})
+
+const adminSettings = name => ({
+  settings: { site_title: name, username: name, password_configured: true, theme_options: { owner: name } },
+  api_secret: 'secret-' + name
+})
+
+test('后台手动刷新时列表 503 也要执行配置撤权，复用登录验证且不再查询版本或写入', async t => {
+  const config = twoSites()
+  let revoked = false
+  const { mount, requests } = frontendFixture(t, config, url => {
+    if (!revoked) return Response.json(url.endsWith('/api/config') ? adminConfig(true, 'rose') : { ...adminSettings('B'), servers: [] })
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(false, 'amber'), version: 'v2', last_workers_version: 'v3', last_agent_version: ''
+    })
+    return new Response(null, { status: 503 })
+  })
+  const { getLastAuthSeq, getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const { VERSION, LAST_WORKERS_VERSION, LAST_AGENT_VERSION } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const root = await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.apiSecret, 'secret-B')
+  assert.equal(admin.canMutateSite, true)
+  const before = getLastAuthSeq(bases[1])
+  const changes = []
+  window.addEventListener('cfsm-auth-changed', event => changes.push(event.detail))
+  revoked = true
+  const start = requests.length
+  await admin.refreshServers()
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.canMutateSite, false)
+  assert.equal(admin.apiSecret, '')
+  assert.equal(admin.loginConfigReady, true)
+  assert.ok(getLastAuthSeq(bases[1]) > before)
+  assert.deepEqual(changes, [{ baseUrl: bases[1], authorized: false, authVersion: getAuthVersion(bases[1]) }])
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+  assert.equal(root.activeOptions.accent_color, 'amber')
+  assert.deepEqual([VERSION.value, LAST_WORKERS_VERSION.value, LAST_AGENT_VERSION.value], ['v2', 'v3', ''])
+  admin.newServerName = 'blocked'
+  await admin.addServer()
+  assert.deepEqual(requests.slice(start).map(r => r.body?.action || r.url), ['list', bases[1] + '/api/config'])
+})
+
+test('后台手动刷新配置 503 保留有效会话，迟到的旧拒绝也不能覆盖新配置', async t => {
+  const pending = deferredResponse()
+  const config = twoSites()
+  let reads = 0
+  const { mount } = frontendFixture(t, config, url => {
+    if (url.startsWith('https://api.github.com/')) return Response.json({ tag_name: 'v1' })
+    if (!url.endsWith('/api/config')) return Response.json({ ...adminSettings('B'), servers: [] })
+    reads++
+    if (reads === 2) return new Response(null, { status: 503 })
+    if (reads === 3) return pending.promise
+    return Response.json({ ...adminConfig(true, reads === 1 ? 'rose' : 'blue'), last_agent_version: 'v' + reads })
+  })
+  const { getLastAuthSeq } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const root = await mount('App')
+  const admin = await mount(adminPath)
+  const before = getLastAuthSeq(bases[1])
+  await admin.refreshServers()
+  assert.equal(admin.isLoggedIn, true)
+  assert.equal(admin.canMutateSite, true)
+  assert.equal(admin.apiSecret, 'secret-B')
+  assert.equal(config.site_configs[1].authorization, true)
+  assert.equal(getLastAuthSeq(bases[1]), before)
+  const older = admin.refreshServers()
+  await admin.refreshServers()
+  pending.resolve(Response.json(adminConfig(false, 'amber')))
+  await older
+  assert.equal(admin.canMutateSite, true)
+  assert.equal(admin.latestAgentVersion, 'v4')
+  assert.equal(root.activeOptions.accent_color, 'blue')
+  assert.ok(getLastAuthSeq(bases[1]) > before)
+})
+
+test('手动刷新配置返回 401 时原地撤权并重新读取本站验证，不触发跳转或版本查询', async t => {
+  let reads = 0
+  const { mount, requests, reload } = frontendFixture(t, twoSites(), url => {
+    if (!url.endsWith('/api/config')) return Response.json({ ...adminSettings('B'), servers: [] })
+    if (++reads === 2) return new Response(null, { status: 401 })
+    return Response.json(adminConfig(reads === 1, 'rose'))
+  })
+  await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.canMutateSite, true)
+  await admin.refreshServers()
+  await nextTurn()
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.canMutateSite, false)
+  assert.equal(admin.apiSecret, '')
+  assert.equal(admin.loginConfigReady, true)
+  assert.equal(reads, 3)
+  assert.ok(requests.every(r => r.url.startsWith(bases[1])))
+  assert.equal(window.location.assign.mock.callCount(), 0)
+  assert.equal(reload.mock.callCount(), 0)
+})
+
+test('仅 Cookie 会话的 401 广播退出，另一标签页按站点撤销后台权限并清空密钥', async t => {
+  const config = twoSites()
+  const { mount } = frontendFixture(t, config, url => {
+    if (url.endsWith('/expired')) return new Response(null, { status: 401 })
+    return Response.json(url.endsWith('/api/config') ? adminConfig(true, 'rose') : { ...adminSettings('B'), servers: [] })
+  })
+  const { http, authStorageChange } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const { STORAGE } = await vite.ssrLoadModule('/src/frontend/utils/constants.js')
+  assert.equal(storage.has(siteBTokenKey), false)
+  const result = await http.getByIndex('/expired', 1, { autoRedirect: false })
+  assert.equal(result.status, 401)
+  const notice = storage.get(STORAGE.AUTH_SYNC)
+  assert.ok(notice)
+  const { baseUrl, action, v } = JSON.parse(notice)
+  assert.deepEqual([baseUrl, action, v], [bases[1], 'logout', result.authVersion])
+  assert.deepEqual(authStorageChange({ key: STORAGE.AUTH_SYNC, newValue: notice }), { baseUrl: bases[1], revoked: true })
+  // 接收端只接收 storage 事件，不接收发送端的同页撤权通知。
+  await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.apiSecret, 'secret-B')
+  assert.equal(admin.canMutateSite, true)
+  storageEvent(STORAGE.AUTH_SYNC, notice)
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.canMutateSite, false)
+  assert.equal(admin.apiSecret, '')
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+})
+
+for (const receiver of ['主题抽屉', '后台']) {
+  test(`双标签页 Cookie 会话收到 401 只广播一次，${receiver}复核 401 仅本地撤权`, async t => {
+    const config = twoSites()
+    let expired = false
+    const { mount, requests } = frontendFixture(t, config, url => {
+      if (expired) return new Response(null, { status: 401 })
+      return Response.json(url.endsWith('/api/config') ? adminConfig(true, 'rose') : { ...adminSettings('B'), servers: [] })
+    })
+    // 两个标签页共享 localStorage，各自持有独立的认证版本和本地事件。
+    const sender = await vite.ssrLoadModule('/src/frontend/utils/http.js?sender')
+    const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const tab = receiver === '后台' ? await mount(adminPath) : await mount(drawerPath, { apiIndex: 1 })
+    if (receiver === '后台') assert.equal(tab.apiSecret, 'secret-B')
+    else await tab.showDrawer()
+    const version = getAuthVersion(bases[1])
+    const writes = t.mock.method(localStorage, 'setItem')
+    const broadcasts = () => writes.mock.calls.filter(call => call.arguments[0] === 'cfsm_auth_sync')
+    const senderEvents = new EventTarget()
+    const dispatch = t.mock.method(window, 'dispatchEvent', event => senderEvents.dispatchEvent(event))
+    expired = true
+    assert.equal(storage.has(siteBTokenKey), false)
+    const result = await sender.http.getByIndex('/expired', 1, { autoRedirect: false })
+    dispatch.mock.restore()
+    assert.equal(result.status, 401)
+    assert.equal(broadcasts().length, 1)
+    assert.equal(getAuthVersion(bases[1]), version)
+    const local = []
+    window.addEventListener('cfsm-auth-changed', event => local.push(event.detail))
+    const start = requests.length
+    storageEvent('cfsm_auth_sync', storage.get('cfsm_auth_sync'))
+    await nextTurn()
+    assert.deepEqual(requests.slice(start).map(r => r.url), [bases[1] + '/api/config'])
+    assert.equal(broadcasts().length, 1)
+    assert.equal(getAuthVersion(bases[1]), version + 2)
+    assert.deepEqual(local, [{ baseUrl: bases[1], authorized: false, authVersion: version + 2 }])
+    assert.deepEqual(config.site_configs.map(site => site.authorization), [true, false])
+    if (receiver === '后台') {
+      assert.equal(tab.apiSecret, '')
+      assert.equal(tab.canMutateSite, false)
+      assert.equal(tab.isLoggedIn, false)
+    } else {
+      assert.equal(tab.admin, false)
+      assert.equal(tab.open, false)
+    }
+  })
+}
+
+for (const action of ['add', 'export_servers', 'import_servers']) {
+  test(`后台站点 B 的真实 ${action} 请求收到 401，保留哈希路由并原地加载 B 的登录验证`, async t => {
+    const { mount, requests, route, reload } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+      if (body?.action === action) return new Response(null, { status: 401 })
+      if (url.endsWith('/api/config')) return Response.json(count === 1 ? adminConfig(true, 'rose') : {
+        ...adminConfig(false, 'rose'), turnstile_login_enabled: true, turnstile_site_key: 'login-b'
+      })
+      return Response.json({ ...adminSettings('B'), servers: [] })
+    })
+    route.name = 'Admin'
+    window.location.hash = '#/admin?apiIndex=1'
+    window.turnstile = { render: t.mock.fn(() => 'widget-b'), remove: t.mock.fn() }
+    await mount('App')
+    const admin = await mount(adminPath)
+    assert.equal(admin.apiSecret, 'secret-B')
+    if (action === 'add') {
+      admin.newServerName = 'new-b'
+      await admin.addServer()
+    } else {
+      const panel = await mount('views/admin/components/DatabasePanel', { trans: {}, selectedApiIndex: 1 })
+      if (action === 'export_servers') await panel.handleExport()
+      else await panel.handleFileSelect({ target: { files: [{ text: async () => '[{"id":"new-b"}]' }] } })
+    }
+    await nextTurn()
+    assert.equal(requests.at(-2).method, 'POST')
+    assert.equal(requests.at(-2).url, bases[1] + '/admin/api')
+    assert.equal(requests.at(-2).body.action, action)
+    assert.equal(window.location.assign.mock.callCount(), 0)
+    assert.equal(reload.mock.callCount(), 0)
+    assert.equal(window.location.hash, '#/admin?apiIndex=1')
+    assert.equal(route.query.apiIndex, '1')
+    assert.equal(admin.selectedApiIndex, 1)
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(admin.canMutateSite, false)
+    assert.equal(admin.apiSecret, '')
+    assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+    assert.equal(admin.loginConfigReady, true)
+    assert.equal(admin.turnstileSiteKey, 'login-b')
+    assert.equal(window.turnstile.render.mock.callCount(), 1)
+  })
+}
+
+test('后台从 B 切到 A 立即锁定旧表单，异站通知不打断，同站通知后必须复核并读到 A 的设置才允许提交', async t => {
+  const config = twoSites()
+  const first = deferredResponse()
+  const latest = deferredResponse()
+  const settings = deferredResponse()
+  let configReads = 0
+  const { mount, requests, route } = frontendFixture(t, config, (url, count, { body }) => {
+    const siteA = url.startsWith(bases[0])
+    if (url.endsWith('/api/config')) {
+      if (!siteA) return Response.json(adminConfig(true, 'rose'))
+      return (++configReads === 1 ? first : latest).promise
+    }
+    if (body.action === 'get_settings') return siteA && !requests.some(r => r.body?.action === 'save_settings')
+      ? settings.promise : Response.json(adminSettings(siteA ? 'A' : 'B'))
+    return Response.json({ success: true, servers: [{ id: siteA ? 'server-a' : 'server-b' }] })
+  })
+  await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.siteSettingsLoaded, true)
+  assert.equal(admin.settings.site_title, 'B')
+  assert.equal(admin.servers[0].id, 'server-b')
+  const oldSettings = admin.settings
+  route.query.apiIndex = '0'
+  assert.equal(admin.siteSettingsLoaded, false)
+  assert.equal(admin.adminSiteLoading, true)
+  assert.equal(admin.settings.site_title, '')
+  assert.equal(admin.apiSecret, '')
+  assert.deepEqual(admin.servers, [])
+  const assertLocked = async () => {
+    const before = requests.length
+    assert.equal(admin.canMutateSite, false)
+    // 即使异步输入把完整有效的旧设置传回来，也必须拒绝所有写操作。
+    admin.settings = oldSettings
+    admin.newServerName = 'old'
+    for (const mutate of ['saveSettings', 'addServer', 'saveEdit', 'saveBatchEdit', 'confirmDelete', 'batchDelete',
+      'handleUpgradeDatabase', 'handleClearHistory', 'sendTestNotification', 'queryD1Usage']) await admin[mutate]()
+    assert.equal(requests.length, before)
+  }
+  await assertLocked()
+  syncEvent(1)
+  assert.equal(configReads, 1)
+  syncEvent(0)
+  first.resolve(Response.json(adminConfig(false, 'amber')))
+  await nextTurn()
+  assert.equal(configReads, 2)
+  assert.equal(admin.adminSiteLoading, true)
+  await assertLocked()
+  latest.resolve(Response.json(adminConfig(true, 'blue')))
+  await nextTurn()
+  assert.equal(admin.adminSiteLoading, true)
+  assert.equal(admin.siteSettingsLoaded, false)
+  await assertLocked()
+  settings.resolve(Response.json(adminSettings('A')))
+  await nextTurn()
+  assert.equal(admin.adminSiteLoading, false)
+  assert.equal(admin.siteSettingsLoaded, true)
+  assert.equal(admin.settings.site_title, 'A')
+  assert.equal(admin.apiSecret, 'secret-A')
+  assert.equal(admin.servers[0].id, 'server-a')
+  await admin.saveSettings()
+  const writes = requests.filter(request => request.body?.action === 'save_settings')
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].url, bases[0] + '/admin/api')
+  assert.equal(writes[0].body.settings.site_title, 'A')
+  assert.deepEqual(writes[0].body.settings.appearance_options.theme_options, { owner: 'A' })
+  assert.equal(admin.siteSettingsLoaded, true)
+})
+
+test('后台切站后设置读取失败保持禁写，重试成功才恢复', async t => {
+  let failed = true
+  const { mount, requests } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+    if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'blue'))
+    if (body.action === 'get_settings' && url.startsWith(bases[0]) && failed) return new Response(null, { status: 503 })
+    return Response.json({ ...adminSettings('current'), servers: [] })
+  })
+  const admin = await mount(adminPath)
+  assert.equal(admin.siteSettingsLoaded, true)
+  admin.selectedApiIndex = 0
+  assert.equal(admin.siteSettingsLoaded, false)
+  await admin.handleAdminApiIndexChange()
+  assert.equal(admin.adminSiteLoading, false)
+  assert.equal(admin.siteSettingsLoaded, false)
+  const before = requests.length
+  admin.newServerName = 'blocked'
+  await admin.addServer()
+  assert.equal(requests.length, before)
+  failed = false
+  await admin.initAdmin()
+  assert.equal(admin.canMutateSite, true)
+})
+
+for (const leave of ['切站', '卸载']) {
+  test(`后台${leave}后旧站 get_settings 和 list 的 401 不清令牌、不跳转、不撤权`, async t => {
+    const config = twoSites()
+    const settings = deferredResponse()
+    const list = deferredResponse()
+    const { mount, unmount, requests, route, reload } = frontendFixture(t, config, (url, count, { body }) => {
+      if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'blue'))
+      if (url.startsWith(bases[1])) return body.action === 'get_settings' ? settings.promise : list.promise
+      return Response.json({ ...adminSettings('A'), servers: [{ id: 'a' }] })
+    })
+    const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    storage.set(siteATokenKey, 'current-a')
+    storage.set(siteBTokenKey, 'current-b')
+    await mount('App')
+    const admin = await mount(adminPath)
+    assert.deepEqual(requests.slice(1).map(r => r.body.action), ['get_settings', 'list'])
+    const before = bases.map(base => getAuthVersion(base))
+    if (leave === '切站') {
+      route.query.apiIndex = '0'
+      await nextTurn()
+      assert.equal(admin.settings.site_title, 'A')
+      assert.equal(admin.canMutateSite, true)
+    } else {
+      unmount(admin)
+    }
+    settings.resolve(new Response(null, { status: 401 }))
+    list.resolve(new Response(null, { status: 401 }))
+    await nextTurn()
+    assert.equal(storage.get(siteATokenKey), 'current-a')
+    assert.equal(storage.get(siteBTokenKey), 'current-b')
+    assert.deepEqual(bases.map(base => getAuthVersion(base)), before)
+    assert.equal(window.location.assign.mock.callCount(), 0)
+    assert.equal(reload.mock.callCount(), 0)
+    assert.deepEqual(config.site_configs.map(site => site.authorization), [true, true])
+    if (leave === '切站') {
+      assert.equal(admin.settings.site_title, 'A')
+      assert.equal(admin.servers[0].id, 'a')
+    }
+  })
+}
+
+for (const loginFirst of [true, false]) {
+  test(`后台提前提交密码，${loginFirst ? '403 先返回时主动加载验证' : '配置先返回时继续初始化验证'}，Turnstile 可用`, async t => {
+    const initial = deferredResponse()
+    const login = deferredResponse()
+    const data = {
+      ...adminConfig(false, 'rose'), turnstile_login_enabled: true, turnstile_site_key: 'key-b'
+    }
+    const { mount, requests } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+      if (count === 1) return initial.promise
+      if (body?.action === 'login') return login.promise
+      return Response.json(data)
+    })
+    const render = t.mock.fn(() => 'widget-b')
+    window.turnstile = { render, reset: t.mock.fn(), remove: t.mock.fn() }
+    const admin = await mount(adminPath)
+    const submitted = admin.handleLogin()
+    assert.equal(requests[1].body.action, 'login')
+    if (!loginFirst) {
+      initial.resolve(Response.json(data))
+      await nextTurn()
+      assert.equal(render.mock.callCount(), 1)
+    }
+    login.resolve(new Response(null, { status: 403 }))
+    await submitted
+    assert.equal(requests.filter(r => r.url.endsWith('/api/config')).length, loginFirst ? 2 : 1)
+    assert.equal(render.mock.callCount(), 1)
+    if (loginFirst) {
+      render.mock.calls[0].arguments[1].callback('already-verified')
+      initial.resolve(Response.json(data))
+      await nextTurn()
+      assert.equal(render.mock.callCount(), 1)
+      assert.equal(window.turnstile.remove.mock.callCount(), 0)
+      assert.equal(admin.turnstileToken, 'already-verified')
+    }
+    assert.ok(requests.every(r => r.url.startsWith(bases[1])))
+    assert.equal(admin.loginLoading, false)
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(admin.loginConfigReady, true)
+    assert.equal(admin.turnstileSiteKey, 'key-b')
+    assert.equal(admin.turnstileLoginEnabled, true)
+    assert.match(admin.loginError, /verification/)
+    const [target, options] = render.mock.calls.at(-1).arguments
+    assert.equal(target, '#admin-turnstile-container')
+    assert.equal(options.sitekey, 'key-b')
+    options.callback('challenge-response')
+    assert.equal(admin.turnstileToken, 'challenge-response')
+  })
+}
+
+test('无效后台 apiIndex 从启动到登录都不访问首站或改写路由，省略和空字符串才默认首站', async t => {
+  const { mount, requests, route, router, unmount } = frontendFixture(t, null, () => Response.json(adminConfig(false, 'blue')))
+  storage.set(siteATokenKey, 'site-a')
+  for (const invalid of ['99', '-1', 'abc', '1bad', '1?other', '0.3', '2', ['0', '1']]) {
+    route.query.apiIndex = invalid
+    const query = Array.isArray(invalid) ? 'apiIndex=0&apiIndex=1' : 'apiIndex=' + invalid
+    const config = await startupConfig('#/admin?' + query)
+    const admin = await mount(adminPath, {}, config)
+    assert.equal(admin.selectedApiIndex, -1)
+    assert.equal(admin.selectedApiBase, '')
+    assert.equal(admin.isLoggedIn, false)
+    assert.match(admin.loginError, /apiIndex/)
+    await admin.handleLogin()
+    await admin.handlePasskeyLogin()
+    await admin.logout()
+    await admin.saveSettings()
+    await admin.handleApiIndexChange(invalid)
+    assert.deepEqual(route.query.apiIndex, invalid)
+    assert.equal(requests.length, 0)
+    assert.equal(router.replace.mock.callCount(), 0)
+    unmount(admin)
+  }
+  for (const value of [undefined, '']) {
+    route.query.apiIndex = value
+    const admin = await mount(adminPath, {}, twoSites())
+    assert.equal(admin.selectedApiIndex, 0)
+    assert.equal(requests.at(-1).url, bases[0] + '/api/config')
+    const count = requests.length
+    route.query.apiIndex = '99'
+    await nextTurn()
+    assert.equal(admin.selectedApiIndex, -1)
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(requests.length, count)
+    assert.equal(router.replace.mock.callCount(), 0)
+    unmount(admin)
+  }
+})
+
+test('无效配置禁止编辑，后续列表授权也不能恢复残缺配置', async t => {
+  const config = twoSites()
+  const site = config.site_configs[1]
+  const invalid = [{ success: false }, { success: false, authorization: true }, {}, { authorization: 'true' }]
+  const { mount, requests, unmount } = frontendFixture(t, config, url => url.endsWith('/api/config')
+    ? Response.json(invalid.shift()) : Response.json({ servers: [], sysConfig: { authorization: true } }))
+  const { fetchServersAll } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  while (invalid.length) {
+    syncEvent(1)
+    await nextTurn()
+    await fetchServersAll()
+    assert.equal(site.config_unavailable, true)
+    assert.equal(site.authorization, false)
+    assert.equal(site.theme_options.accent_color, 'rose')
+    assert.equal(drawer.admin, false)
+    await drawer.showDrawer()
+    await drawer.save()
+    assert.equal(drawer.open, false)
+  }
+  unmount(drawer)
+  for (const target of [config, { authorization: true, config_unavailable: true }]) {
+    site.authorization = true
+    const blocked = await mount(drawerPath, { apiIndex: target === config ? 1 : 0 }, target)
+    assert.equal(blocked.admin, false)
+    await blocked.showDrawer()
+    assert.equal(blocked.open, false)
+    await blocked.save()
+    assert.equal(blocked.saved, false)
+    unmount(blocked)
+  }
+  assert.ok(requests.every(r => r.method === 'GET'))
+})
+
+test('空槽的完整配置复核不会被列表的授权标志取消', async t => {
+  const config = twoSites()
+  config.site_configs[1] = null
+  const pending = deferredResponse()
+  const { mount, requests } = frontendFixture(t, config, url => url.endsWith('/api/config')
+    ? pending.promise : Response.json({ servers: [], sysConfig: { authorization: true } }))
+  const { fetchServersAll } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  syncEvent(1)
+  await fetchServersAll()
+  assert.equal(config.site_configs[1], null)
+  assert.equal(drawer.admin, false)
+  pending.resolve(Response.json(adminConfig(true, 'amber')))
+  await nextTurn()
+  assert.equal(drawer.admin, true)
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'amber')
+  assert.equal(requests.length, 3)
+})
+
+test('非当前站点收到退出或令牌删除通知会立即撤权，普通通知不能直接授予权限', async t => {
+  const config = twoSites()
+  const { mount, requests } = frontendFixture(t, config)
+  const { logout } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 0 })
+  await drawer.showDrawer()
+  logout(bases[1])
+  const cookieLogout = storage.get('cfsm_auth_sync')
+  assert.equal(JSON.parse(cookieLogout).action, 'logout')
+  for (const [key, value] of [
+    ['cfsm_auth_sync', cookieLogout],
+    ['cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], loggedIn: false })],
+    [siteBTokenKey, null]
+  ]) {
+    config.site_configs[1].authorization = true
+    storageEvent(key, value)
+    assert.equal(config.site_configs[1].authorization, false)
+    assert.equal(config.authorization, true)
+    assert.equal(drawer.open, true)
+    syncEvent(1)
+    assert.equal(config.site_configs[1].authorization, false)
+  }
+  assert.equal((await mount(drawerPath, { apiIndex: 1 })).admin, false)
+  assert.equal(requests.length, 0)
+})
+
+for (const revoked of [false, true]) {
+  test(`保存请求早于跨标签页${revoked ? '退出，迟到的成功响应失效' : '复核，成功后旧复核不能覆盖主题'}`, async t => {
+    const post = deferredResponse()
+    const read = deferredResponse()
+    const config = twoSites()
+    const { mount, requests } = frontendFixture(t, config, url =>
+      url.endsWith('/api/config') ? read.promise : post.promise)
+    await mount('App')
+    const drawer = await mount(drawerPath, { apiIndex: 1 })
+    await drawer.showDrawer()
+    drawer.draft.accent_color = 'amber'
+    const save = drawer.save()
+    if (revoked) storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    else syncEvent(1)
+    assert.equal(drawer.open, !revoked)
+    assert.deepEqual(requests.map(r => r.url), [bases[1] + '/api/theme_options', bases[1] + '/api/config'])
+    post.resolve(Response.json({ success: true }))
+    await save
+    assert.equal(drawer.open, false)
+    assert.equal(drawer.saved, !revoked)
+    assert.equal(config.site_configs[1].theme_options.accent_color, revoked ? 'rose' : 'amber')
+    read.resolve(Response.json(adminConfig(!revoked, 'rose')))
+    await nextTurn()
+    assert.equal(config.site_configs[1].theme_options.accent_color, revoked ? 'rose' : 'amber')
+    assert.equal(drawer.admin, !revoked)
+  })
+}
+
+test('同一认证版本下列表、渐进列表和详情共用站内顺序，旧授权不能覆盖新撤权', async t => {
+  const config = twoSites()
+  const pending = []
+  const { mount } = frontendFixture(t, config, url => {
+    if (url.startsWith(bases[0])) return Response.json({ sysConfig: { authorization: true } })
+    pending.push(deferredResponse())
+    return pending.at(-1).promise
+  })
+  const { fetchServerDetail, fetchServersAll, fetchServersAllWithProgress } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+  const version = getAuthVersion(bases[1])
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  const events = []
+  window.addEventListener('cfsm-auth-changed', event => {
+    if (event.detail.baseUrl === bases[1]) events.push(event.detail.authorized)
+  })
+  const detail = () => fetchServerDetail('node', 1)
+  const progress = () => fetchServersAllWithProgress(() => {})
+  for (const [older, newer] of [[detail, detail], [fetchServersAll, detail], [detail, progress], [progress, fetchServersAll]]) {
+    const stale = older()
+    const fresh = newer()
+    pending[1].resolve(Response.json({ sysConfig: { authorization: false } }))
+    await fresh
+    pending[0].resolve(Response.json({ sysConfig: { authorization: true } }))
+    await stale
+    assert.equal(drawer.admin, false)
+    assert.equal(config.site_configs[0].authorization, true)
+    assert.equal(config.site_configs[1].authorization, false)
+    assert.deepEqual(events, [false])
+    assert.equal(getAuthVersion(bases[1]), version)
+    pending.length = events.length = 0
+  }
+})
+
+for (const reason of ['切站', '撤权']) {
+  test(`后台${reason}后旧剪贴板回调不能恢复复制状态，旧计时器也不能清除新会话的提示`, async t => {
+    const { mount, route } = frontendFixture(t, twoSites(), url => {
+      if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'blue'))
+      return Response.json({ ...adminSettings(url.startsWith(bases[0]) ? 'A' : 'B'), servers: [{ id: 'node' }] })
+    })
+    window.location.protocol = 'https:'
+    let pending
+    const writeText = t.mock.fn(() => pending?.promise)
+    navigator.clipboard = { writeText }
+    t.after(() => { delete navigator.clipboard })
+    await mount('App')
+    const admin = await mount(adminPath)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const copyAll = () => {
+      admin.copyCmd('node')
+      admin.openDeleteModal('node')
+      return Promise.all([
+        admin.copyServerNote({ id: 'node', note: 'note' }),
+        admin.copyServerSpec({ key: 'cpu', text: 'CPU' }),
+        admin.copyCustomCmd(), admin.copyAutoDiscoveryCmd(), admin.copyUninstallCmd()
+      ])
+    }
+    const checkCopied = copied => {
+      assert.equal(admin.copiedNoteServerId, copied ? 'node' : null)
+      assert.equal(admin.copiedSpecKey, copied ? 'cpu' : null)
+      for (const field of ['copiedCmd', 'autoDiscoveryCopied', 'uninstallCopied']) assert.equal(admin[field], copied, field)
+    }
+    await copyAll()
+    checkCopied(true)
+    t.mock.timers.tick(500)
+    pending = deferredResponse()
+    const previous = copyAll()
+    assert.equal(writeText.mock.callCount(), 10)
+    if (reason === '切站') route.query.apiIndex = '0'
+    else storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    checkCopied(false)
+    pending.resolve()
+    await previous
+    checkCopied(false)
+    await nextTurn()
+    if (reason === '撤权') {
+      assert.equal(admin.isLoggedIn, false)
+      await admin.initAdmin()
+    }
+    assert.equal(admin.canMutateSite, true)
+    pending = null
+    await copyAll()
+    checkCopied(true)
+    t.mock.timers.tick(1000)
+    checkCopied(true)
+    t.mock.timers.tick(500)
+    checkCopied(false)
+  })
+
+  test(`后台${reason}清空安装、自动发现、卸载和批量编辑表单，不混用旧参数与新密钥`, async t => {
+    const { mount, route } = frontendFixture(t, twoSites(), url => {
+      if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'blue'))
+      const data = adminSettings(url.startsWith(bases[0]) ? 'A' : 'B')
+      data.settings.wss_report_enabled = true
+      return Response.json({ ...data, servers: [] })
+    })
+    await mount('App')
+    const admin = await mount(adminPath)
+    const defaults = {
+      copyServerId: '', currentServerName: '', targetOs: 'linux', installMode: 'current-user', installGhProxy: '',
+      installVersion: '', installInstance: '', pingSource: '', collectInterval: 0, reportInterval: 30,
+      wssReportInterval: 2, connectionMode: 'auto', pingMode: 'tcp', customCt: '', customCu: '', customCm: '',
+      customBd: '', node1: '', node2: '', node3: '', node4: '', explicitEmptyNodes: {}, networkInterface: '',
+      resetDay: 1, rxCorrection: '', txCorrection: '', autoUpdate: false, copiedCmd: false,
+      autoDiscoveryTargetOs: 'linux', autoDiscoveryInstallMode: 'current-user', autoDiscoveryName: '',
+      autoDiscoveryInstance: '', autoDiscoveryVersion: '', autoDiscoveryAutoUpdate: false,
+      autoDiscoveryGhProxy: '', autoDiscoveryCopied: false, deleteServerId: '', deleteTargetOs: 'linux',
+      deleteVersion: 'go', deleteInstallMode: 'current-user', deleteGhProxy: '', deleteInstance: '',
+      deleteAllInstances: false, uninstallCopied: false, copiedServerId: null, copiedNoteServerId: null,
+      copiedSpecKey: null, autoUpdatePendingEnable: false, changeAdminPassword: false, dbOperation: '',
+      showCopyModal: false, showAutoDiscoveryModal: false, showDeleteModal: false, showBatchEditModal: false
+    }
+    for (const [key, value] of Object.entries(defaults)) {
+      admin[key] = value === false ? true : typeof value === 'number' ? 60 : 'old-b'
+    }
+    admin.explicitEmptyNodes = { custom_ct: true }
+    admin.autoDiscoveryGhProxy = 'https://proxy-b.example'
+    admin.autoDiscoveryName = 'host-b'
+    admin.autoDiscoveryInstance = 'instance-b'
+    const fields = Object.keys(admin.batchEditForm)
+    for (const key of fields) admin.batchEditEnabled[key] = true
+    assert.match(admin.getAutoDiscoveryInstallCommand(), /proxy-b\.example/)
+    assert.equal(admin.apiSecret, 'secret-B')
+    if (reason === '切站') route.query.apiIndex = '0'
+    else storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    assert.equal(admin.apiSecret, '')
+    for (const [key, value] of Object.entries(defaults)) assert.deepEqual(admin[key], value, key)
+    assert.deepEqual(admin.batchEditEnabled, Object.fromEntries(fields.map(field => [field, false])))
+    await nextTurn()
+    if (reason === '切站') {
+      assert.equal(admin.apiSecret, 'secret-A')
+      const command = admin.getAutoDiscoveryInstallCommand()
+      assert.match(command, /secret-A/)
+      assert.doesNotMatch(command, /old-b|secret-B|proxy-b|instance-b|host-b/)
+    } else {
+      assert.equal(admin.isLoggedIn, false)
+      assert.equal(admin.apiSecret, '')
+    }
+  })
+}
+
+test('后台切站会重置密码可见性和所有操作状态，旧请求结束不影响新站仍在进行的操作', async t => {
+  const config = twoSites()
+  const pending = [[], []]
+  let failRefresh = false
+  const { mount, route, requests } = frontendFixture(t, config, (url, count, { body }) => {
+    const index = url.startsWith(bases[0]) ? 0 : 1
+    const name = index === 0 ? 'A' : 'B'
+    if (url.endsWith('/api/config')) return Response.json(adminConfig(true, index ? 'rose' : 'blue'))
+    if (body.action === 'get_settings') return Response.json(adminSettings(name))
+    if (body.action === 'list' && !body.refresh) return Response.json({ servers: [{ id: name, name }] })
+    if (failRefresh) return new Response(null, { status: 503 })
+    const response = deferredResponse()
+    pending[index].push({ response, action: body.action ?? new URL(url).pathname })
+    return response.promise
+  })
+  storage.set(siteBTokenKey, 'keep-b')
+  await mount('App')
+  const admin = await mount(adminPath)
+  const assertFlags = expected => {
+    for (const flag of ['saving', 'batchEditing', 'dbLoading', 'testNotificationLoading', 'd1UsageLoading', 'cacheRefreshing']) {
+      assert.equal(admin[flag], expected, flag)
+    }
+  }
+  const startActions = () => {
+    admin.selectedServers = [admin.servers[0].id]
+    admin.openBatchEditModal()
+    admin.batchEditEnabled.is_hidden = true
+    return Promise.all([
+      admin.saveSettings(), admin.refreshServersCache(), admin.saveBatchEdit(),
+      admin.queryD1Usage(), admin.sendTestNotification(), admin.handleClearHistory(), admin.handleUpgradeDatabase()
+    ])
+  }
+  admin.togglePassword('jwtSecret')
+  admin.togglePassword('login')
+  assert.equal(admin.passwordVisible.jwtSecret, true)
+  const previous = startActions()
+  assertFlags(true)
+  assert.deepEqual(pending[1].map(item => item.action), [
+    'save_settings', 'list', 'edit', 'd1_usage', 'send_test_notification', '/clearHistory', '/updateDatabase'
+  ])
+  route.query.apiIndex = '0'
+  assertFlags(false)
+  assert.ok(Object.values(admin.passwordVisible).every(value => !value))
+  await nextTurn()
+  assert.equal(admin.settings.site_title, 'A')
+  const current = startActions()
+  assertFlags(true)
+  assert.equal(pending[0].length, 7)
+  for (const { response, action } of pending[1]) {
+    response.resolve(action.startsWith('/') ? new Response(null, { status: 401 })
+      : Response.json({ success: true, servers: [{ id: 'stale' }], message: 'stale' }))
+  }
+  await previous
+  assertFlags(true)
+  assert.equal(storage.get(siteBTokenKey), 'keep-b')
+  assert.equal(admin.saveResult, null)
+  assert.equal(admin.alertMessage, null)
+  assert.equal(admin.dbResult, null)
+  assert.equal(admin.d1UsageResult, null)
+  assert.equal(admin.servers[0].id, 'A')
+  for (const { response } of pending[0]) response.resolve(Response.json({ success: true, servers: [{ id: 'A' }] }))
+  await current
+  assertFlags(false)
+  assert.equal(admin.saveResult.success, true)
+  assert.deepEqual(requests.filter(r => r.body?.action === 'save_settings').map(r => [r.url, r.body.settings.site_title]),
+    [[bases[1] + '/admin/api', 'B'], [bases[0] + '/admin/api', 'A']])
+  failRefresh = true
+  assert.equal(await admin.loadServers({ refresh: true }), false)
+  await admin.refreshServersCache()
+  assert.equal(admin.alertMessage, admin.trans.operationFailed)
+  assert.equal(admin.cacheRefreshing, false)
+})
+
+test('提前登录的 403 复核尚在请求时初始 503 不能取消验证，切站销毁控件并隔离旧回调', async t => {
+  const initial = deferredResponse()
+  const retry = deferredResponse()
+  const challenge = name => Response.json({
+    ...adminConfig(false, 'rose'), turnstile_login_enabled: true, turnstile_site_key: 'key-' + name
+  })
+  const { mount, requests, unmount } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+    if (count === 1) return initial.promise
+    if (body?.action === 'login') return new Response(null, { status: 403 })
+    return url.startsWith(bases[1]) ? retry.promise : challenge('a')
+  })
+  const render = t.mock.fn((selector, options) => options.sitekey)
+  const remove = t.mock.fn()
+  window.turnstile = { render, remove, reset: t.mock.fn() }
+  const admin = await mount(adminPath)
+  const submitted = admin.handleLogin()
+  await nextTurn()
+  assert.equal(requests.length, 3)
+  assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+  initial.resolve(new Response(null, { status: 503 }))
+  await nextTurn()
+  assert.equal(admin.loginConfigReady, false)
+  retry.resolve(challenge('b'))
+  await submitted
+  assert.equal(admin.loginConfigReady, true)
+  assert.equal(render.mock.callCount(), 1)
+  const old = render.mock.calls[0].arguments[1]
+  assert.equal(old.sitekey, 'key-b')
+  const switching = admin.handleApiIndexChange(0)
+  assert.deepEqual(remove.mock.calls[0].arguments, ['key-b'])
+  old.callback('late-b')
+  assert.equal(admin.turnstileToken, '')
+  await switching
+  const current = render.mock.calls[1].arguments[1]
+  assert.equal(current.sitekey, 'key-a')
+  current.callback('token-a')
+  old.callback('token-b')
+  old['error-callback']()
+  old['expired-callback']()
+  assert.equal(admin.turnstileToken, 'token-a')
+  assert.equal(storage.get('turnstile_token'), 'token-a')
+  unmount(admin)
+  assert.deepEqual(remove.mock.calls.at(-1).arguments, ['key-a'])
+  current.callback('late-a')
+  assert.equal(storage.get('turnstile_token'), 'token-a')
+})
+
+test('非法 WebSocket 站点索引返回断开的句柄，手动重连也不会访问首站', async t => {
+  const { sockets } = frontendFixture(t, twoSites())
+  const { createLiveSocket } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  for (const index of [99, -1, 0.5, '0', null, NaN]) {
+    const onStatus = t.mock.fn()
+    const socket = createLiveSocket('all', { onStatus }, index)
+    assert.deepEqual(onStatus.mock.calls[0].arguments, [{ connected: false, reason: 'invalid apiIndex' }])
+    socket.reconnect()
+    socket.close()
+    assert.equal(socket.isConnected, false)
+  }
+  assert.equal(sockets.length, 0)
+})
+
+test('后台启动只访问指定站点，首站全局 Turnstile 不会拦截站点 B 或抢先渲染登录验证', async t => {
+  const { mount, requests, route, unmount } = frontendFixture(t, null, url => Response.json(url.startsWith(bases[0])
+    ? { ...adminConfig(false, 'blue'), turnstile_enabled: true, turnstile_site_key: 'key-a' }
+    : adminConfig(false, 'rose')))
+  document.getElementById = () => null
+  const render = t.mock.fn((selector, options) => options.errorCallback?.())
+  window.turnstile = { render }
+  const config = await startupConfig('#/admin?apiIndex=1')
+  assert.equal(config.site_configs[0], null)
+  assert.equal(config.site_configs[1].turnstile_enabled, false)
+  const admin = await mount(adminPath, {}, config)
+  assert.equal(admin.selectedApiIndex, 1)
+  assert.equal(admin.loginConfigReady, true)
+  assert.equal(admin.turnstileEnabled, false)
+  assert.deepEqual(requests.map(r => r.url), Array(2).fill(bases[1] + '/api/config'))
+  unmount(admin)
+  const first = await startupConfig('#/admin?apiIndex=0')
+  assert.equal(first.site_configs[0].turnstile_enabled, true)
+  assert.equal(first.site_configs[1], null)
+  assert.equal(render.mock.callCount(), 0)
+  window.location.search = '?apiIndex=1'
+  delete route.query.apiIndex
+  const fromSearch = await startupConfig('#/admin')
+  assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+  assert.equal(fromSearch.site_configs[0], null)
+  const fromSearchAdmin = await mount(adminPath, {}, fromSearch)
+  assert.equal(fromSearchAdmin.selectedApiIndex, 1)
+  assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+  assert.equal(render.mock.callCount(), 0)
+})
+
+test('详情页卸载后迟到的 401 不清除任一站凭据、不撤权也不跳转', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount, unmount, requests, route, reload } = frontendFixture(t, config, () => pending.promise)
+  storage.set(siteATokenKey, 'token-a')
+  storage.set(siteBTokenKey, 'token-b')
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  assert.equal(requests[0].url, bases[1] + '/api/server?id=node')
+  unmount(page)
+  route.query.apiIndex = '0'
+  pending.resolve(new Response(null, { status: 401 }))
+  await nextTurn()
+  assert.equal(window.location.assign.mock.callCount(), 0)
+  assert.equal(reload.mock.callCount(), 0)
+  assert.equal(storage.get(siteATokenKey), 'token-a')
+  assert.equal(storage.get(siteBTokenKey), 'token-b')
+  assert.deepEqual(config.site_configs.map(site => site.authorization), [true, true])
+  assert.equal(requests.length, 1)
+})
+
+for (const missing of [false, true]) test(`详情页${missing ? '空配置槽' : '已有配置'}的 Cookie 会话可读 48 小时历史，撤权后旧详情和令牌均无效`, async t => {
+  const config = twoSites()
+  if (missing) config.site_configs[1] = null
+  else config.site_configs[1].authorization = false
+  const { mount, requests } = frontendFixture(t, config, url => url.includes('/api/server?')
+    ? Response.json({ id: 'node', sysConfig: { authorization: true } }) : Response.json([]))
+  await mount('App')
+  const page = await mount('views/ServerDetail')
+  if (missing) assert.equal(config.site_configs[1], null)
+  else assert.equal(config.site_configs[1].authorization, true)
+  assert.equal(storage.has(siteBTokenKey), false)
+  page.setTimeRange(48)
+  await nextTurn()
+  assert.equal(page.showLoginModal, false)
+  assert.equal(page.currentHours, 48)
+  assert.equal(requests.at(-1).url, bases[1] + '/api/history/all?id=node&hours=48')
+  assert.equal(requests.at(-1).headers.Authorization, undefined)
+  assert.equal(requests.at(-1).credentials, 'include')
+  const count = requests.length
+  storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+  storage.set(siteBTokenKey, 'stale')
+  page.setTimeRange(1)
+  page.setTimeRange(48)
+  assert.equal(page.showLoginModal, true)
+  assert.equal(requests.length, count + 1)
+})
+
+test('从 B 详情返回首页或切换详情站点会恢复目标站主题和壁纸', async t => {
+  const config = twoSites()
+  const a = config.site_configs[0].theme_options
+  const b = config.site_configs[1].theme_options
+  a.bg_desktop_urls = 'https://a.example/a.jpg'
+  b.bg_desktop_urls = 'https://b.example/b.jpg'
+  config.theme_options = b
+  config.custom_bg = 'https://b.example/legacy.jpg'
+  config.site_configs[0].custom_bg = 'https://a.example/legacy.jpg'
+  const { mount, route, unmount } = frontendFixture(t, config, url => {
+    if (url.includes('/api/history/')) return Response.json([])
+    if (url.endsWith('/api/theme_options')) return Response.json({ success: true })
+    return Response.json({ id: 'node', servers: [], sysConfig: { show_price: false } })
+  })
+  route.name = 'Server'
+  const root = await mount('App')
+  const wallpaper = await mount('components/WallpaperLayer')
+  const show = (accent, url) => {
+    assert.equal(root.activeOptions.accent_color, accent)
+    assert.equal(wallpaper.source, url)
+  }
+  const detail = await mount('views/ServerDetail')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  drawer.draft.accent_color = 'amber'
+  await drawer.save()
+  show('amber', b.bg_desktop_urls)
+  unmount(drawer)
+  unmount(detail)
+  route.name = 'Dashboard'
+  delete route.query.apiIndex
+  const dashboard = await mount('views/Dashboard')
+  show('blue', a.bg_desktop_urls)
+  assert.equal(dashboard.dashboardThemeOptions.accent_color, 'blue')
+  unmount(dashboard)
+  route.name = 'Server'
+  route.query.apiIndex = '1'
+  const back = await mount('views/ServerDetail')
+  show('amber', b.bg_desktop_urls)
+  unmount(back)
+  route.query.apiIndex = '0'
+  await mount('views/ServerDetail')
+  show('blue', a.bg_desktop_urls)
+  window.dispatchEvent(new CustomEvent('theme-options-changed', { detail: {} }))
+  assert.equal(wallpaper.source, config.site_configs[0].custom_bg)
+})
+
+test('启动时 HTTP 200 的失败配置或缺失授权也不可用于恢复编辑权限', async t => {
+  const { mount, unmount } = frontendFixture(t, null, url => Response.json(url.startsWith(bases[0])
+    ? { success: false, authorization: true } : { theme_options: { accent_color: 'rose' } }))
+  const single = await startupConfig('#/', [bases[0]])
+  assert.equal(single.config_unavailable, true)
+  assert.equal(single.authorization, false)
+  const multi = await startupConfig('#/')
+  assert.deepEqual(multi.site_configs, [null, null])
+  assert.equal(multi.authorization, false)
+  for (const index of [0, 1]) {
+    const config = await startupConfig('#/admin?apiIndex=' + index)
+    assert.equal(config.site_configs[index].config_unavailable, true)
+    assert.equal(config.site_configs[index].authorization, false)
+    const drawer = await mount(drawerPath, { apiIndex: index }, config)
+    assert.equal(drawer.admin, false)
+    unmount(drawer)
+  }
+})
+
+test('活动站令牌被删除时立即回滚，切站后迟到的复核也不能恢复原站权限', async t => {
+  const config = twoSites()
+  const pending = deferredResponse()
+  const { mount, setProps, requests } = frontendFixture(t, config, () => pending.promise)
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  await drawer.showDrawer()
+  storageEvent(siteBTokenKey)
+  assert.equal(drawer.open, false)
+  assert.equal(drawer.admin, false)
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(requests[0].url, bases[1] + '/api/config')
+  await setProps(drawer, { apiIndex: 0 })
+  pending.resolve(Response.json(adminConfig(true, 'amber')))
+  await nextTurn()
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'rose')
+  assert.equal(drawer.admin, true)
+})
+
+for (const reason of ['Cookie 退出', '移除令牌', '清空存储', '同标签页 401']) {
+  test(`后台收到当前站点的${reason}后立即清除密钥、锁定写入并重新加载登录验证`, async t => {
+    const config = twoSites()
+    const stale = deferredResponse()
+    const verification = deferredResponse()
+    let signedOut = false
+    const { mount, unmount, requests, events } = frontendFixture(t, config, (url, count, { body }) => {
+      if (url.endsWith('/api/config')) return signedOut ? verification.promise : Response.json(adminConfig(true, 'rose'))
+      if (url.endsWith('/expired')) return new Response(null, { status: 401 })
+      if (body.action === 'get_settings') return signedOut ? stale.promise : Response.json(adminSettings('B'))
+      return Response.json({ servers: [{ id: 'b' }] })
+    })
+    const { http, notifyAuthChanged } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    window.turnstile = { render: t.mock.fn(() => 'b-widget'), remove: t.mock.fn() }
+    await mount('App')
+    const listeners = () => ['storage', 'cfsm-auth-changed'].map(key => getEventListeners(events, key))
+    const before = listeners()
+    const admin = await mount(adminPath)
+    assert.equal(admin.apiSecret, 'secret-B')
+    assert.equal(admin.canMutateSite, true)
+    notifyAuthChanged(bases[0], false)
+    storageEvent(siteATokenKey)
+    assert.equal(admin.isLoggedIn, true)
+    assert.equal(admin.canMutateSite, true)
+    signedOut = true
+    const settings = admin.loadSettings()
+    if (reason === 'Cookie 退出') storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+    if (reason === '移除令牌') storageEvent(siteBTokenKey)
+    if (reason === '清空存储') storageEvent(null)
+    if (reason === '同标签页 401') await http.getByIndex('/expired', 1, { autoRedirect: false })
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(admin.checkLoginStatus(), false)
+    assert.equal(admin.canMutateSite, false)
+    assert.equal(admin.adminSiteLoading, false)
+    assert.equal(admin.apiSecret, '')
+    assert.deepEqual(admin.servers, [])
+    assert.equal(requests.at(-1).url, bases[1] + '/api/config')
+    admin.newServerName = 'blocked'
+    await admin.addServer()
+    await admin.saveSettings()
+    assert.ok(requests.every(r => !r.body || ['get_settings', 'list'].includes(r.body.action)))
+    stale.resolve(Response.json(adminSettings('stale')))
+    await settings
+    assert.equal(admin.apiSecret, '')
+    assert.equal(admin.siteSettingsLoaded, false)
+    verification.resolve(Response.json({
+      ...adminConfig(false, 'rose'), turnstile_login_enabled: true, turnstile_site_key: 'b-key'
+    }))
+    await nextTurn()
+    assert.equal(admin.loginConfigReady, true)
+    assert.equal(admin.turnstileSiteKey, 'b-key')
+    assert.equal(window.turnstile.render.mock.callCount(), 1)
+    unmount(admin)
+    assert.deepEqual(listeners(), before)
+  })
+}
+
+for (const status of [200, 401, 403]) {
+  test(`首页卸载后列表迟到的 ${status} 不影响后台授权、凭据或路由`, async t => {
+    const config = twoSites()
+    config.site_configs[0].authorization = false
+    const pending = deferredResponse()
+    const { mount, unmount, requests, reload } = frontendFixture(t, config, async url => {
+      if (url.endsWith('/api/config')) return Response.json(adminConfig(false, 'rose'))
+      await pending.promise
+      return status === 200 ? Response.json({ servers: [], sysConfig: { authorization: true } })
+        : new Response(null, { status })
+    })
+    const { fetchServersAll } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+    const { getAuthVersion } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    storage.set(siteATokenKey, 'token-a')
+    storage.set(siteBTokenKey, 'token-b')
+    await mount('App')
+    const dashboard = await mount('views/Dashboard')
+    assert.deepEqual(requests.map(r => r.url), bases.map(base => base + '/api/servers'))
+    const progressive = dashboard.refreshPromise
+    let active = true
+    const plain = fetchServersAll({ isCurrent: () => active })
+    active = false
+    unmount(dashboard)
+    const admin = await mount(adminPath)
+    assert.equal(admin.isLoggedIn, false)
+    storage.set('turnstile_verified', 'verified')
+    storage.set('turnstile_token', 'challenge')
+    const versions = bases.map(base => getAuthVersion(base))
+    const events = []
+    window.addEventListener('cfsm-auth-changed', event => events.push(event.detail))
+    pending.resolve()
+    await Promise.all([plain, progressive])
+    assert.deepEqual(events, [])
+    assert.deepEqual(bases.map(base => getAuthVersion(base)), versions)
+    assert.deepEqual(config.site_configs.map(site => site.authorization), [false, false])
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(storage.get(siteATokenKey), 'token-a')
+    assert.equal(storage.get(siteBTokenKey), 'token-b')
+    assert.equal(storage.get('turnstile_token'), 'challenge')
+    assert.equal(storage.get('turnstile_verified'), 'verified')
+    assert.equal(window.location.assign.mock.callCount(), 0)
+    assert.equal(reload.mock.callCount(), 0)
+  })
+}
+
+for (const slot of ['已加载', '空槽', '不可用']) {
+  test(`同版本详情授权优先于晚到的旧配置，${slot}站点保留授权且可编辑完整主题`, async t => {
+    const config = twoSites()
+    if (slot === '空槽') config.site_configs[1] = null
+    if (slot === '不可用') config.site_configs[1] = { authorization: false, config_unavailable: true }
+    const pending = deferredResponse()
+    const { mount } = frontendFixture(t, config, url => url.endsWith('/api/config') ? pending.promise
+      : Response.json({ id: 'node', sysConfig: { authorization: true } }))
+    const { fetchServerDetail } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+    const { getAuthVersion, getLastAuthSeq } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    await mount('App')
+    const drawer = await mount(drawerPath, { apiIndex: 1 })
+    await drawer.showDrawer()
+    syncEvent(1)
+    const version = getAuthVersion(bases[1])
+    await fetchServerDetail('node', 1)
+    const seq = getLastAuthSeq(bases[1])
+    assert.equal(drawer.admin, slot === '已加载')
+    pending.resolve(Response.json({
+      ...adminConfig(false, 'amber'), turnstile_enabled: true,
+      theme_options: { accent_color: 'amber', extension: { keep: 1 } }
+    }))
+    await nextTurn()
+    assert.equal(getAuthVersion(bases[1]), version)
+    assert.equal(getLastAuthSeq(bases[1]), seq)
+    assert.equal(config.site_configs[1].authorization, true)
+    assert.equal(drawer.admin, true)
+    assert.equal(drawer.loginRequired, false)
+    if (slot === '已加载') {
+      assert.equal(drawer.open, true)
+      assert.equal(drawer.draft.accent_color, 'rose')
+    } else {
+      assert.equal(config.site_configs[1].config_unavailable, false)
+      assert.equal(config.site_configs[1].turnstile_enabled, true)
+      assert.deepEqual(config.site_configs[1].theme_options.extension, { keep: 1 })
+      await drawer.showDrawer()
+      assert.equal(drawer.draft.accent_color, 'amber')
+    }
+  })
+}
+
+test('新配置撤权后旧详情不能恢复权限，空槽补齐配置也不能覆盖更新的拒绝结论', async t => {
+  const config = twoSites()
+  const detail = deferredResponse()
+  const read = deferredResponse()
+  let first = true
+  const { mount } = frontendFixture(t, config, url => {
+    if (url.endsWith('/api/config')) return first ? Response.json(adminConfig(false, 'blue')) : read.promise
+    return first ? detail.promise : Response.json({ sysConfig: { authorization: false } })
+  })
+  const { fetchServerDetail } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  await mount('App')
+  const drawer = await mount(drawerPath, { apiIndex: 1 })
+  const older = fetchServerDetail('node', 1)
+  await drawer.handleStorage({ key: siteBTokenKey, newValue: 'ping' })
+  detail.resolve(Response.json({ sysConfig: { authorization: true } }))
+  await older
+  assert.equal(drawer.admin, false)
+  assert.equal(config.site_configs[1].authorization, false)
+  first = false
+  config.site_configs[1] = null
+  syncEvent(1)
+  await fetchServerDetail('node', 1)
+  read.resolve(Response.json(adminConfig(true, 'amber')))
+  await nextTurn()
+  assert.equal(config.site_configs[1].theme_options.accent_color, 'amber')
+  assert.equal(config.site_configs[1].authorization, false)
+  assert.equal(drawer.admin, false)
+})
+
+test('从 B 的详情进入后台并切换站点，强调色和壁纸跟随当前站点', async t => {
+  const config = twoSites()
+  const { mount, unmount, route } = frontendFixture(t, config, url => {
+    if (url.includes('/api/server?')) return Response.json({ id: 'node' })
+    if (url.includes('/api/history/')) return Response.json([])
+    const index = url.startsWith(bases[0]) ? 0 : 1
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(true, index ? 'rose' : 'blue'), custom_bg: bases[index] + '/wall.jpg'
+    })
+    return Response.json({ ...adminSettings(index ? 'B' : 'A'), servers: [] })
+  })
+  route.name = 'Server'
+  const root = await mount('App')
+  const wallpaper = await mount('components/WallpaperLayer')
+  const detail = await mount('views/ServerDetail')
+  assert.equal(root.activeOptions.accent_color, 'rose')
+  unmount(detail)
+  route.name = 'Admin'
+  route.query.apiIndex = '0'
+  const admin = await mount(adminPath)
+  const checkTheme = index => {
+    assert.equal(root.activeOptions.accent_color, index ? 'rose' : 'blue')
+    assert.equal(wallpaper.source, bases[index] + '/wall.jpg')
+    assert.equal(admin.selectedApiIndex, index)
+  }
+  checkTheme(0)
+  for (const index of [1, 0]) {
+    admin.selectedApiIndex = index
+    await admin.handleAdminApiIndexChange()
+    checkTheme(index)
+  }
+})
+
+for (const [cached, verificationStatus] of [[false, 401], [true, 401], [true, 200]]) {
+  test(`后台从 B 切至配置 401 的 A（${cached ? '已有缓存' : '空槽'}，登录复核 ${verificationStatus}），登录页清空强调色、壁纸和页脚`, async t => {
+    let reads = 0
+    const { mount, route, provided } = frontendFixture(t, null, url => {
+      if (url.startsWith(bases[0])) {
+        if (++reads === 1 || verificationStatus === 401) return new Response(null, { status: 401 })
+        return Response.json(adminConfig(false, 'blue'))
+      }
+      if (url.endsWith('/api/config')) return Response.json({
+        ...adminConfig(true, 'rose'),
+        theme_options: { accent_color: 'rose', bg_desktop_urls: '/wall-b.jpg', custom_footer_text: 'Footer B' }
+      })
+      return Response.json({ ...adminSettings('B'), servers: [] })
+    })
+    const { DEFAULT_GLASS_THEME_OPTIONS } = await vite.ssrLoadModule('/src/frontend/utils/themeOptions.js')
+    route.name = 'Admin'
+    const config = await startupConfig('#/admin?apiIndex=1')
+    if (cached) config.site_configs[0] = {
+      ...adminConfig(true, 'blue'), custom_bg: '/old-a.jpg',
+      theme_options: { accent_color: 'blue', custom_footer_text: 'Old Footer A' }
+    }
+    const root = await mount('App', {}, config)
+    const wallpaper = await mount('components/WallpaperLayer', {}, config)
+    const admin = await mount(adminPath, {}, config)
+    assert.equal(admin.isLoggedIn, true)
+    assert.equal(root.activeOptions.accent_color, 'rose')
+    assert.equal(wallpaper.source, '/wall-b.jpg')
+    assert.equal(root.activeOptions.custom_footer_text, 'Footer B')
+    await admin.handleApiIndexChange(0)
+    await nextTurn()
+    assert.equal(admin.selectedApiIndex, 0)
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(admin.apiSecret, '')
+    assert.equal(admin.loginConfigReady, verificationStatus === 200)
+    if (cached) assert.equal(config.site_configs[0].config_unavailable, true)
+    else assert.equal(config.site_configs[0], null)
+    assert.equal(config.site_configs[1].authorization, true)
+    assert.equal(root.activeOptions.accent_color, DEFAULT_GLASS_THEME_OPTIONS.accent_color)
+    assert.equal(wallpaper.source, '')
+    assert.equal(root.activeOptions.custom_footer_text, '')
+    const html = await renderComponent(adminPath, {}, admin, {
+      appConfig: config, activeThemeOptions: provided(root).activeThemeOptions
+    })
+    assert.match(html, /id="login-overlay"/)
+    assert.doesNotMatch(html, /Footer B|Old Footer A/)
+  })
+}
+
+test('离开后重新进入 A，旧配置 401 不会使新配置失效或清掉当前主题', async t => {
+  const config = twoSites()
+  const old = deferredResponse()
+  let firstA = true
+  const { mount } = frontendFixture(t, config, url => {
+    const siteA = url.startsWith(bases[0])
+    if (siteA && firstA) {
+      firstA = false
+      return old.promise
+    }
+    if (url.endsWith('/api/config')) return Response.json(adminConfig(true, siteA ? 'blue' : 'rose'))
+    return Response.json({ ...adminSettings(siteA ? 'A' : 'B'), servers: [] })
+  })
+  const root = await mount('App')
+  const admin = await mount(adminPath)
+  const previous = admin.handleApiIndexChange(0)
+  await admin.handleApiIndexChange(1)
+  await admin.handleApiIndexChange(0)
+  old.resolve(new Response(null, { status: 401 }))
+  await previous
+  assert.equal(config.site_configs[0].config_unavailable, false)
+  assert.equal(root.activeOptions.accent_color, 'blue')
+  assert.equal(admin.canMutateSite, true)
+  assert.equal(admin.apiSecret, 'secret-A')
+})
+
+test('当前站后台写入 401 后有效的本站主题仍用于登录页', async t => {
+  const config = twoSites()
+  const { mount, route, provided } = frontendFixture(t, config, (url, count, { body }) => {
+    if (body?.action === 'add') return new Response(null, { status: 401 })
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(count === 1, 'rose'),
+      theme_options: { accent_color: 'rose', bg_desktop_urls: '/wall-b.jpg', custom_footer_text: 'Footer B' }
+    })
+    return Response.json({ ...adminSettings('B'), servers: [] })
+  })
+  route.name = 'Admin'
+  const root = await mount('App')
+  const wallpaper = await mount('components/WallpaperLayer')
+  const admin = await mount(adminPath)
+  admin.newServerName = 'node'
+  await admin.addServer()
+  await nextTurn()
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.loginConfigReady, true)
+  assert.equal(config.site_configs[1].config_unavailable, false)
+  assert.equal(root.activeOptions.accent_color, 'rose')
+  assert.equal(wallpaper.source, '/wall-b.jpg')
+  const html = await renderComponent(adminPath, {}, admin, {
+    appConfig: config, activeThemeOptions: provided(root).activeThemeOptions
+  })
+  assert.match(html, /id="login-overlay"/)
+  assert.match(html, /Footer B/)
+})
+
+test('直达后台 B 后切至配置 503 的 A，新挂载的登录页脚不显示 B 的备注', async t => {
+  const { mount, route, provided } = frontendFixture(t, null, url => {
+    if (url.startsWith(bases[0])) return new Response(null, { status: 503 })
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(true, 'rose'), theme_options: { custom_footer_text: 'Footer B' }
+    })
+    return Response.json({ ...adminSettings('B'), servers: [] })
+  })
+  route.name = 'Admin'
+  const config = await startupConfig('#/admin?apiIndex=1')
+  const root = await mount('App', {}, config)
+  const admin = await mount(adminPath, {}, config)
+  const context = { appConfig: config, activeThemeOptions: provided(root).activeThemeOptions }
+  assert.match(await renderComponent('components/Footer', {}, null, context), /Footer B/)
+  await admin.handleApiIndexChange(0)
+  assert.equal(config.theme_options.custom_footer_text, 'Footer B')
+  assert.equal(context.activeThemeOptions.value.custom_footer_text, '')
+  const html = await renderComponent(adminPath, {}, admin, context)
+  assert.match(html, /id="login-overlay"/)
+  assert.doesNotMatch(html, /Footer B/)
+})
+
+for (const cached of [false, true]) {
+  test(`后台从 B 切换至配置 503 的 A（${cached ? '已有缓存' : '空槽'}），登录页恢复默认强调色并清除壁纸`, async t => {
+    const config = twoSites()
+    config.site_configs[0] = cached ? { ...adminConfig(true, 'blue'), custom_bg: '/old-a.jpg' } : null
+    const { mount, route } = frontendFixture(t, config, url => {
+      if (url.startsWith(bases[0])) return new Response(null, { status: 503 })
+      if (url.endsWith('/api/config')) return Response.json({
+        ...adminConfig(true, 'rose'), theme_options: { accent_color: 'rose', bg_desktop_urls: '/wall-b.jpg' }
+      })
+      return Response.json({ ...adminSettings('B'), servers: [] })
+    })
+    const { DEFAULT_GLASS_THEME_OPTIONS } = await vite.ssrLoadModule('/src/frontend/utils/themeOptions.js')
+    route.name = 'Admin'
+    const root = await mount('App')
+    const wallpaper = await mount('components/WallpaperLayer')
+    const admin = await mount(adminPath)
+    assert.equal(root.activeOptions.accent_color, 'rose')
+    assert.equal(wallpaper.source, '/wall-b.jpg')
+    await admin.handleApiIndexChange(0)
+    assert.equal(admin.selectedApiIndex, 0)
+    assert.equal(admin.isLoggedIn, false)
+    assert.equal(root.activeOptions.accent_color, DEFAULT_GLASS_THEME_OPTIONS.accent_color)
+    assert.equal(wallpaper.source, '')
+  })
+}
+
+test('直达后台 B 后返回首页按需加载 A 的完整配置，仅首次请求、同步主题和抽屉权限', async t => {
+  const pending = deferredResponse()
+  const { mount, unmount, requests, route } = frontendFixture(t, null, url => {
+    if (url.endsWith('/api/config')) return url.startsWith(bases[0]) ? pending.promise : Response.json(adminConfig(true, 'rose'))
+    if (url.endsWith('/api/servers')) return Response.json({ servers: [], sysConfig: { show_price: false, authorization: true } })
+    return Response.json({ ...adminSettings('B'), servers: [] })
+  })
+  route.name = 'Admin'
+  const config = await startupConfig('#/admin?apiIndex=1')
+  const root = await mount('App', {}, config)
+  const wallpaper = await mount('components/WallpaperLayer', {}, config)
+  const admin = await mount(adminPath, {}, config)
+  assert.equal(config.site_configs[0], null)
+  assert.ok(requests.every(r => r.url.startsWith(bases[1])))
+  const siteB = structuredClone(config.site_configs[1])
+  unmount(admin)
+  route.name = 'Dashboard'
+  delete route.query.apiIndex
+  const drawer = await mount(drawerPath, {}, config)
+  const dashboard = await mount('views/Dashboard', {}, config)
+  const reads = () => requests.filter(r => r.url === bases[0] + '/api/config')
+  assert.equal(reads().length, 1)
+  assert.equal(reads()[0].credentials, 'include')
+  assert.equal(drawer.admin, false)
+  const options = { accent_color: 'blue', bg_desktop_urls: bases[0] + '/wall.jpg', extension: { owner: 'A' } }
+  pending.resolve(Response.json({
+    ...adminConfig(true, 'blue'), site_title: 'Site A', frontend_ws_timeout_minutes: '4', theme_options: options
+  }))
+  await nextTurn()
+  assert.equal(config.site_configs[0].authorization, true)
+  assert.deepEqual(config.site_configs[0].theme_options, options)
+  assert.deepEqual(config.site_configs[1], siteB)
+  assert.equal(root.activeOptions.accent_color, 'blue')
+  assert.equal(wallpaper.source, options.bg_desktop_urls)
+  assert.equal(dashboard.sysConfig.site_title, 'Site A')
+  assert.equal(dashboard.sysConfig.frontend_ws_timeout_minutes, 4)
+  assert.deepEqual(dashboard.sysConfig.theme_options, options)
+  assert.equal(drawer.admin, true)
+  assert.match(await renderComponent(drawerPath, {}, drawer), /theme-config-btn/)
+  await drawer.showDrawer()
+  assert.equal(drawer.draft.accent_color, 'blue')
+  drawer.cancel()
+  unmount(dashboard)
+  await mount('views/Dashboard', {}, config)
+  assert.equal(reads().length, 1)
+  assert.equal(requests.filter(r => r.url.endsWith('/api/servers')).length, 4)
+})
+
+for (const first of ['首页请求', '跨标签页复核']) {
+  test(`从后台 B 返回首页补齐 A 时跨标签页登录，${first}先返回也能同步配置且不覆盖预览`, async t => {
+    const initial = deferredResponse()
+    const login = deferredResponse()
+    let reads = 0
+    const { mount, unmount, route, sockets } = frontendFixture(t, null, url => {
+      if (url === bases[0] + '/api/config') return (++reads === 1 ? initial : login).promise
+      if (url === bases[1] + '/api/config') return Response.json(adminConfig(true, 'rose'))
+      if (url.endsWith('/api/servers')) return Response.json({
+        servers: [{ id: 'node' }], sysConfig: { show_price: false, authorization: true }
+      })
+      return Response.json({ ...adminSettings('B'), servers: [] })
+    })
+    route.name = 'Admin'
+    const config = await startupConfig('#/admin?apiIndex=1')
+    const root = await mount('App', {}, config)
+    const wallpaper = await mount('components/WallpaperLayer', {}, config)
+    const admin = await mount(adminPath, {}, config)
+    assert.equal(config.site_configs[0], null)
+    assert.equal(root.activeOptions.accent_color, 'rose')
+    unmount(admin)
+    route.name = 'Dashboard'
+    delete route.query.apiIndex
+    const drawer = await mount(drawerPath, {}, config)
+    const page = await mount('views/Dashboard', {}, config)
+    assert.equal(reads, 1)
+    assert.equal(drawer.admin, false)
+    storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[0], action: 'login' }))
+    assert.equal(reads, 2)
+    const stale = () => initial.resolve(Response.json(adminConfig(false, 'amber')))
+    if (first === '首页请求') {
+      stale()
+      await nextTurn()
+      assert.equal(config.site_configs[0], null)
+      assert.equal(drawer.admin, false)
+    }
+    const options = { accent_color: 'blue', bg_desktop_urls: '/wall-a.jpg', extension: { owner: 'A' } }
+    login.resolve(Response.json({
+      ...adminConfig(true, 'blue'), site_title: 'Site A', theme_options: options, frontend_ws_timeout_minutes: '4'
+    }))
+    await nextTurn()
+    assert.equal(drawer.admin, true)
+    assert.equal(config.site_configs[0].authorization, true)
+    assert.equal(root.activeOptions.accent_color, 'blue')
+    assert.equal(wallpaper.source, '/wall-a.jpg')
+    assert.equal(page.sysConfig.site_title, 'Site A')
+    assert.deepEqual(page.sysConfig.theme_options, options)
+    assert.equal(page.sysConfig.frontend_ws_timeout_minutes, 4)
+    await drawer.showDrawer()
+    drawer.draft.accent_color = 'emerald'
+    drawer.draft.bg_desktop_urls = '/preview.jpg'
+    if (first === '跨标签页复核') stale()
+    await nextTurn()
+    assert.equal(reads, 2)
+    assert.equal(drawer.open, true)
+    assert.equal(page.sysConfig.theme_options.accent_color, 'emerald')
+    assert.equal(root.activeOptions.accent_color, 'emerald')
+    assert.equal(wallpaper.source, '/preview.jpg')
+    assert.equal(page.sysConfig.frontend_ws_timeout_minutes, 4)
+    assert.deepEqual(config.site_configs[0].theme_options, options)
+    assert.equal(config.site_configs[1].theme_options.accent_color, 'rose')
+    const active = sockets.filter(socket => !socket.closed)
+    assert.equal(active.length, 2)
+    const timer = t.mock.method(globalThis, 'setTimeout', () => ({}))
+    active.find(socket => new URL(socket.url).hostname === 'a.example').dispatchEvent(new Event('open'))
+    assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [240000])
+    timer.mock.restore()
+  })
+}
+
+test('首页卸载后抽屉才补齐首站配置，不向当前页面发布主题', async t => {
+  const config = twoSites()
+  config.site_configs[0] = null
+  const initial = deferredResponse()
+  const login = deferredResponse()
+  const { mount, unmount } = frontendFixture(t, config, (url, count) =>
+    url.endsWith('/api/config') ? (count === 1 ? initial : login).promise : Response.json({ servers: [], sysConfig: { show_price: false } }))
+  await mount('App')
+  await mount(drawerPath)
+  const page = await mount('views/Dashboard')
+  syncEvent(0)
+  initial.resolve(Response.json(adminConfig(false, 'amber')))
+  await nextTurn()
+  unmount(page)
+  const changes = t.mock.fn()
+  window.addEventListener('theme-options-changed', changes)
+  login.resolve(Response.json({ ...adminConfig(true, 'blue'), site_title: 'Site A' }))
+  await nextTurn()
+  assert.equal(config.site_configs[0].site_title, 'Site A')
+  assert.notEqual(page.sysConfig.site_title, 'Site A')
+  assert.equal(changes.mock.callCount(), 0)
+})
+
+for (const leave of ['卸载', '退出']) {
+  test(`首页补齐首站配置期间${leave}，旧响应不能恢复授权或发布旧主题`, async t => {
+    const config = twoSites()
+    config.site_configs[0] = null
+    const pending = deferredResponse()
+    const { mount, unmount } = frontendFixture(t, config, url => url.endsWith('/api/config')
+      ? pending.promise : Response.json({ servers: [], sysConfig: { show_price: false } }))
+    await mount('App')
+    const page = await mount('views/Dashboard')
+    const changes = []
+    window.addEventListener('theme-options-changed', event => changes.push(event.detail.accent_color))
+    if (leave === '卸载') unmount(page)
+    else storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[0], action: 'logout' }))
+    pending.resolve(Response.json(adminConfig(true, 'amber')))
+    await nextTurn()
+    assert.equal(config.site_configs[0], null)
+    assert.ok(!changes.includes('amber'))
+    if (leave === '卸载') assert.deepEqual(changes, [])
+  })
+}
+
+for (const status of [200, 401]) {
+  test(`同站新增服务器后，较早的缓存刷新 ${status} 不覆盖列表或提示、不清理凭据`, async t => {
+    const config = twoSites()
+    const refresh = deferredResponse()
+    let added = false
+    const { mount, requests } = frontendFixture(t, config, (url, count, { body }) => {
+      if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'blue'))
+      if (body.action === 'get_settings') return Response.json(adminSettings('B'))
+      if (body.refresh) return refresh.promise
+      if (body.action === 'add') {
+        added = true
+        return Response.json({ success: true })
+      }
+      return Response.json({ servers: added ? [{ id: 'new', server_group: 'new-group' }] : [] })
+    })
+    storage.set(siteBTokenKey, 'token-b')
+    await mount('App')
+    const admin = await mount(adminPath)
+    const previous = admin.refreshServersCache()
+    assert.equal(requests.at(-1).body.refresh, true)
+    admin.newServerName = 'new'
+    await admin.addServer()
+    await nextTurn()
+    assert.equal(requests.at(-1).body.action, 'list')
+    assert.equal(admin.servers[0].id, 'new')
+    const message = admin.alertMessage
+    refresh.resolve(status === 200 ? Response.json({ servers: [{ id: 'old' }] }) : new Response(null, { status }))
+    await previous
+    assert.deepEqual(admin.servers.map(s => s.id), ['new'])
+    assert.deepEqual(admin.groups, ['new-group'])
+    assert.equal(admin.alertMessage, message)
+    assert.notEqual(admin.alertMessage, admin.trans.cacheCleared)
+    assert.equal(admin.cacheRefreshing, false)
+    assert.equal(admin.canMutateSite, true)
+    assert.equal(storage.get(siteBTokenKey), 'token-b')
+    assert.equal(window.location.assign.mock.callCount(), 0)
+  })
+}
+
+test('B 的排序请求迟到不会清掉 A 正在拖动的服务器', async t => {
+  const previous = deferredResponse()
+  const { mount, requests, route } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+    const name = url.startsWith(bases[0]) ? 'A' : 'B'
+    if (url.endsWith('/api/config')) return Response.json(adminConfig(true, 'rose'))
+    if (body.action === 'save_order' && name === 'B') return previous.promise
+    return Response.json({ ...adminSettings(name), servers: [{ id: name + '1' }, { id: name + '2' }] })
+  })
+  const admin = await mount(adminPath)
+  document.querySelectorAll = () => admin.servers.map(s => ({ dataset: { serverId: s.id } }))
+  admin.handleDragStart({}, 'B1')
+  const drop = admin.handleDrop({}, 'B2')
+  route.query.apiIndex = '0'
+  await nextTurn()
+  admin.handleDragStart({}, 'A2')
+  previous.resolve(Response.json({ success: true }))
+  await drop
+  await admin.handleDrop({}, 'A1')
+  const writes = requests.filter(r => r.body?.action === 'save_order')
+  assert.deepEqual(writes.map(r => [r.url, r.body.orders]), [
+    [bases[1] + '/admin/api', ['B2', 'B1']], [bases[0] + '/admin/api', ['A2', 'A1']]
+  ])
+})
+
+test('GitHub 版本请求悬挂不阻塞后台写入，切站后返回的版本也不覆盖当前站', async t => {
+  const release = deferredResponse()
+  const { mount, route, requests } = frontendFixture(t, twoSites(), (url, count, { body }) => {
+    if (url.startsWith('https://api.github.com/')) return release.promise
+    if (url.endsWith('/api/config')) return Response.json({
+      ...adminConfig(true, 'blue'), last_agent_version: url.startsWith(bases[0]) ? 'v2.0' : undefined
+    })
+    if (body.action === 'get_settings') return Response.json(adminSettings('admin'))
+    return Response.json({ servers: [], success: true })
+  })
+  const admin = await mount(adminPath)
+  assert.ok(requests.some(r => r.url.startsWith('https://api.github.com/')))
+  assert.equal(admin.siteSettingsLoaded, true)
+  assert.equal(admin.adminSiteLoading, false)
+  assert.equal(admin.canMutateSite, true)
+  admin.newServerName = 'usable'
+  await admin.addServer()
+  assert.equal(requests.filter(r => r.body?.action === 'add').length, 1)
+  route.query.apiIndex = '0'
+  await nextTurn()
+  assert.equal(admin.latestAgentVersion, 'v2.0')
+  release.resolve(Response.json({ tag_name: 'v1.0' }))
+  await nextTurn()
+  assert.equal(admin.latestAgentVersion, 'v2.0')
+})
+
+async function resumeTimedOutDashboard(t) {
+  const sites = [...bases, 'https://c.example']
+  const pending = sites.map(deferredResponse)
+  const { initConfig } = await vite.ssrLoadModule('/src/frontend/utils/config.js')
+  const configure = async urls => {
+    document.querySelector = selector => selector === 'meta[name="apiBase"]' ? { content: urls.join(',') } : null
+    await initConfig()
+  }
+  t.after(() => configure(bases))
+  const list = (servers, latestReportUpdates = []) => Response.json({
+    servers, latestReportUpdates, sysConfig: { authorization: true, show_price: false }
+  })
+  const { mount, requests, sockets, visibility } = frontendFixture(t, {
+    site_configs: [{ frontend_ws_timeout_minutes: 4 }, {}, {}]
+  }, (url, count) => {
+    const index = sites.indexOf(new URL(url).origin)
+    return count <= sites.length ? list([{ id: 'old-' + 'abc'[index] }]) : pending[index].promise
+  })
+  await configure(sites)
+  await mount('App')
+  const page = await mount('views/Dashboard')
+  const timer = t.mock.method(globalThis, 'setTimeout', () => ({}))
+  for (const socket of sockets) socket.dispatchEvent(new Event('open'))
+  timer.mock.calls[0].arguments[0]()
+  timer.mock.restore()
+  assert.equal(page.showLiveTimeoutModal, true)
+  visibility(true)
+  visibility(false)
+  assert.equal(requests.length, 6)
+  const arrive = async (index, servers, updates) => {
+    pending[index].resolve(list(servers, updates))
+    await nextTurn()
+  }
+  return { page, arrive, requests, sockets, visibility }
+}
+
+test('首页提前重连后，中间和最终快照均保留实时更新且缓存样本只回放一次', async t => {
+  const { page, sockets, arrive } = await resumeTimedOutDashboard(t)
+  const ts = Date.now()
+  const sample = (serverId, cpu) => ({ serverId, samples: [{ ts, data: { cpu } }] })
+  await arrive(1, [{ id: 'b', cpu: 10 }], [sample('b', 11)])
+  const b = () => page.servers.find(server => server.id === 'b')
+  const live = sockets[3]
+  live.dispatchEvent(new Event('open'))
+  live.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ type: 'batchUpdate', updates: [sample('b', 80)] })
+  }))
+  page.runDashboardTick()
+  assert.equal(b().cpu, 80)
+  await arrive(2, [{ id: 'c', cpu: 20 }], [sample('c', 21)])
+  assert.equal(b().cpu, 80)
+  page.runDashboardTick()
+  assert.equal(b().cpu, 80)
+  assert.equal(page.servers.find(server => server.id === 'c').cpu, 21)
+  await arrive(0, [{ id: 'a', cpu: 30 }], [sample('a', 31)])
+  assert.equal(b().cpu, 80)
+  assert.equal(page.playbackBuffers.has('1:b'), false)
+  page.runDashboardTick()
+  assert.equal(b().cpu, 80)
+  assert.equal(page.servers.find(server => server.id === 'a').cpu, 31)
+  assert.equal(sockets.length, 5)
+  assert.ok(!live.closed)
+})
+
+test('首页所有站点尚未返回时点继续，只按本轮返回的节点逐站订阅，空列表移除旧卡片', async t => {
+  const { page, sockets, arrive } = await resumeTimedOutDashboard(t)
+  page.continueLiveConnection()
+  assert.equal(sockets.length, 3)
+  await arrive(1, [{ id: 'new-b' }])
+  assert.equal(sockets.length, 4)
+  sockets[3].dispatchEvent(new Event('open'))
+  assert.equal(sockets[3].url, sockets[1].url)
+  assert.deepEqual(sockets[3].subscription.ids, ['new-b'])
+  assert.deepEqual(page.servers.map(s => s.id).sort(), ['new-b', 'old-a', 'old-c'])
+  await arrive(2, [])
+  assert.equal(sockets.length, 4)
+  assert.deepEqual(page.servers.map(s => s.id).sort(), ['new-b', 'old-a'])
+  await arrive(0, [{ id: 'new-a' }])
+  assert.equal(sockets.length, 5)
+  sockets[4].dispatchEvent(new Event('open'))
+  assert.deepEqual(sockets[4].subscription.ids, ['new-a'])
+  assert.ok(!sockets[3].closed)
+})
+
+test('首页等待慢站时再次隐藏和显示，已返回站点立即重连并复用本轮 HTTP 请求', async t => {
+  const { sockets, requests, visibility, arrive } = await resumeTimedOutDashboard(t)
+  await arrive(1, [{ id: 'new-b' }])
+  assert.equal(sockets.length, 4)
+  visibility(true)
+  assert.ok(sockets[3].closed)
+  visibility(false)
+  await nextTurn()
+  assert.equal(sockets.length, 5)
+  sockets[4].dispatchEvent(new Event('open'))
+  assert.equal(sockets[4].url, sockets[1].url)
+  assert.deepEqual(sockets[4].subscription.ids, ['new-b'])
+  await arrive(2, [])
+  await arrive(0, [{ id: 'new-a' }])
+  assert.equal(requests.length, 6)
+  assert.equal(sockets.length, 5)
+  assert.ok(!sockets[4].closed)
+})
+
+for (const revoke of [false, true]) {
+  test(`首站超时后恢复可见，B 先返回立即订阅新节点，${revoke ? '退出 B 后点继续只订阅 A' : '等待 A 时保留旧卡片且不重复连接 B'}`, async t => {
+    const pendingA = deferredResponse()
+    const config = twoSites()
+    config.site_configs[0].frontend_ws_timeout_minutes = 4
+    const list = (id, authorization) => Response.json({
+      servers: [{ id, name: id }], sysConfig: { authorization, show_price: false }
+    })
+    const { mount, sockets, visibility, requests } = frontendFixture(t, config, (url, count) => {
+      if (url.startsWith(bases[0])) return count <= 2 ? list('old-a', false) : pendingA.promise
+      return list(count <= 2 ? 'old-b' : 'hidden-b', true)
+    })
+    await mount('App')
+    const page = await mount('views/Dashboard')
+    const [a, b] = sockets
+    const timer = t.mock.method(globalThis, 'setTimeout', () => ({}))
+    a.dispatchEvent(new Event('open'))
+    b.dispatchEvent(new Event('open'))
+    timer.mock.calls[0].arguments[0]()
+    timer.mock.restore()
+    assert.equal(page.showLiveTimeoutModal, true)
+    assert.ok(a.closed && !b.closed)
+    visibility(true)
+    assert.equal(b.closed, true)
+    visibility(false)
+    await nextTurn()
+    const active = () => sockets.filter(socket => !socket.closed)
+    assert.equal(requests.length, 4)
+    assert.equal(page.showLiveTimeoutModal, true)
+    assert.ok(page.servers.some(server => server.id === 'old-a'))
+    assert.deepEqual(active().map(socket => socket.url), [b.url])
+    const recovered = sockets[2]
+    recovered.dispatchEvent(new Event('open'))
+    assert.deepEqual(recovered.subscription.ids, ['hidden-b'])
+    if (revoke) {
+      const updates = [{ serverId: 'hidden-b', samples: [{ ts: Date.now(), data: { cpu: 42 } }] }]
+      recovered.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'batchUpdate', updates }) }))
+      assert.ok(page.playbackBuffers.has('1:hidden-b'))
+      storageEvent('cfsm_auth_sync', JSON.stringify({ baseUrl: bases[1], action: 'logout' }))
+      assert.ok(recovered.closed)
+      assert.equal(active().length, 0)
+      assert.equal(page.playbackBuffers.has('1:hidden-b'), false)
+      page.continueLiveConnection()
+      assert.equal(page.showLiveTimeoutModal, false)
+      assert.ok(active().every(socket => socket.url === a.url))
+    }
+    pendingA.resolve(list('public-a', false))
+    await nextTurn()
+    assert.equal(sockets.filter(socket => socket.url === b.url).length, 2)
+    assert.deepEqual(active().map(socket => socket.url), [revoke ? a.url : b.url])
+    if (revoke) {
+      assert.deepEqual(page.servers.map(server => server.id), ['public-a'])
+      active()[0].dispatchEvent(new Event('open'))
+      assert.deepEqual(active()[0].subscription.ids, ['public-a'])
+    } else {
+      assert.equal(page.showLiveTimeoutModal, true)
+      assert.equal(sockets.length, 3)
+      assert.equal(active()[0], recovered)
+      assert.ok(page.servers.some(server => server.id === 'public-a'))
+    }
+  })
+}
+
+test('首站超时弹窗保留期间隐藏再显示，仅自动重连未超时的站点', async t => {
+  const { mount, visibility, sockets } = frontendFixture(t, {
+    site_configs: [{ frontend_ws_timeout_minutes: 4 }, null]
+  }, url => Response.json({ servers: [{ id: new URL(url).hostname }], sysConfig: { show_price: false } }))
+  const page = await mount('views/Dashboard')
+  const timer = t.mock.method(globalThis, 'setTimeout', () => ({}))
+  const [a, b] = sockets
+  a.dispatchEvent(new Event('open'))
+  b.dispatchEvent(new Event('open'))
+  assert.equal(timer.mock.callCount(), 1)
+  timer.mock.calls[0].arguments[0]()
+  timer.mock.restore()
+  assert.equal(page.showLiveTimeoutModal, true)
+  assert.ok(a.closed && !b.closed)
+  visibility(true)
+  assert.equal(b.closed, true)
+  visibility(false)
+  await nextTurn()
+  assert.equal(page.showLiveTimeoutModal, true)
+  assert.equal(sockets.length, 3)
+  const recovered = sockets[2]
+  assert.equal(recovered.url, b.url)
+  recovered.dispatchEvent(new Event('open'))
+  assert.ok(!recovered.closed)
+  page.continueLiveConnection()
+  assert.equal(page.showLiveTimeoutModal, false)
+  assert.deepEqual(sockets.slice(2).map(socket => socket.url), [b.url, a.url])
+  assert.ok(!recovered.closed)
+  page.closeLiveConnection()
+  assert.ok(sockets.every(socket => socket.closed))
+})
+
+test('已打开的后台主动复核收到拒绝时清除密钥，复用本次配置显示登录表单', async t => {
+  const { mount, requests } = frontendFixture(t, twoSites(), (url, count) => {
+    if (url.endsWith('/api/config')) return Response.json(adminConfig(count === 1, 'blue'))
+    return Response.json({ ...adminSettings('B'), servers: [{ id: 'private' }] })
+  })
+  await mount('App')
+  const admin = await mount(adminPath)
+  assert.equal(admin.apiSecret, 'secret-B')
+  assert.equal(admin.canMutateSite, true)
+  await admin.initAdmin()
+  assert.equal(admin.isLoggedIn, false)
+  assert.equal(admin.apiSecret, '')
+  assert.deepEqual(admin.servers, [])
+  assert.equal(admin.canMutateSite, false)
+  assert.equal(admin.adminSiteLoading, false)
+  assert.equal(admin.loginConfigReady, true)
+  assert.equal(requests.filter(r => r.url.endsWith('/api/config')).length, 2)
 })
 
 test('配置 API 地址时空列表跳转哈希后台，开启价格后恢复可见不重复加载汇率', async t => {

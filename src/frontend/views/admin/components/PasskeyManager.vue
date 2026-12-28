@@ -65,7 +65,12 @@ const resetContext = () => {
 
 onScopeDispose(resetContext)
 
-const request = (data, index = props.apiIndex) => http.postByIndex('/admin/api', data, index, { autoRedirect: false })
+const request = (data, index = props.apiIndex) => {
+  const context = contextVersion
+  return http.postByIndex('/admin/api', data, index, {
+    autoRedirect: false, isCurrent: () => isCurrent(context) && index === props.apiIndex
+  })
+}
 const formatDate = (value) => {
   const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value)
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString()

@@ -36,6 +36,7 @@ export const STORAGE = {
   LANGUAGE_PREFERENCE: 'language_preference',
   VIEW_PREFERENCE: 'monitor_preferred_view',
   JWT_TOKEN: 'jwt_token',
+  AUTH_SYNC: 'cfsm_auth_sync',
   TURNSTILE_TOKEN: 'turnstile_token',
   TURNSTILE_VERIFIED: 'turnstile_verified'
 }

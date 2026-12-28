@@ -209,6 +209,9 @@ import {
   formatBytes, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes
 } from '../utils/api.js'
 import { getApiBases, getPublicAssetUrl, getTitle, hasConfiguredApiBase } from '../utils/config.js'
+import { authStorageChange, getAuthVersion, notifyAuthChanged } from '../utils/http.js'
+import { activateSiteTheme, applySiteConfig, getSiteConfig } from '../utils/siteConfig.js'
+import { fetchTurnstileConfigByIndex } from '../utils/turnstile.js'
 import { ADMIN_ENTRY_URL } from '../router/adminEntryUrl.js'
 import { DEFAULT_SITE_TITLE, STORAGE } from '../utils/constants.js'
 import { currentLang, useTranslation } from '../utils/i18n.js'
@@ -262,10 +265,6 @@ const financeCurrency = computed(() => savedCurrency.value
 function handleCurrencyChange(currency) {
   savedCurrency.value = normalizeFinanceCurrency(currency)
   setStoredFinanceCurrency(savedCurrency.value)
-}
-function handleGuestPreferencesChanged({ detail }) {
-  savedView.value = normalizeGlassDashboardView(detail?.view ?? readPreference(STORAGE.VIEW_PREFERENCE), null)
-  savedCurrency.value = detail?.currency ?? readPreference('cfsm_finance_currency_v1')
 }
 
 const exchangeRates = ref(DEFAULT_EXCHANGE_RATES)
@@ -489,16 +488,49 @@ function runDashboardTick() {
 
 let mounted = false
 let configReady = false
-let refreshPromise = null
+let refresh = null
 let tickTimer
-let liveSockets = []
+const liveSockets = new Map()
+let siteAuthVersions = new Map()
+const revokedSites = new Set()
+const timedOutSites = new Set()
 let liveConnectionClosedByUser = false
 const showLiveTimeoutModal = ref(false)
-const canConnect = () => mounted && configReady && !document.hidden &&
-  !liveConnectionClosedByUser && !showLiveTimeoutModal.value
+const canConnect = () => mounted && configReady && !document.hidden && !liveConnectionClosedByUser
+const canConnectSite = index => canConnect() && !timedOutSites.has(index)
 
-function applySnapshot(data) {
+function isRevokedSite(baseUrl) {
+  const version = siteAuthVersions.get(baseUrl)
+  return version != null && (revokedSites.has(baseUrl) || version !== getAuthVersion(baseUrl))
+}
+
+function revokeSite(baseUrl) {
+  revokedSites.add(baseUrl)
+  if (!isRevokedSite(baseUrl)) return
+  const index = bases.indexOf(baseUrl)
+  closeSiteSocket(index)
+  servers.value = servers.value.filter(server => server.source !== baseUrl)
+  for (const key of playbackBuffers.keys()) {
+    if (key.startsWith(`${index}:`)) playbackBuffers.delete(key)
+  }
+}
+
+function handleStorage(event) {
+  if (event.key === null) return bases.forEach(revokeSite)
+  const change = authStorageChange(event)
+  if (change?.revoked) revokeSite(change.baseUrl)
+}
+
+function handleAuthChanged({ detail }) {
+  if (detail?.authorized === false && bases.includes(detail.baseUrl)) revokeSite(detail.baseUrl)
+}
+
+function applySnapshot(data, { keepPending = false, connect = true } = {}) {
   if (!mounted || !data) return
+  const applied = refresh?.applied
+  const pending = keepPending ? servers.value.filter(server =>
+    !data.siteAuthVersions.has(server.source) && !applied.has(server.source) && !isRevokedSite(server.source)) : []
+  siteAuthVersions = keepPending ? new Map([...siteAuthVersions, ...data.siteAuthVersions]) : data.siteAuthVersions
   const serverConfig = data.sysConfig || {}
   sysConfig.value = {
     ...sysConfig.value,
@@ -511,24 +543,59 @@ function applySnapshot(data) {
     : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
   const current = Date.now()
   now.value = current
-  servers.value = raw.map(server => ({
-    ...server, current_timestamp: current,
-    report_timestamp: normalizeTimestamp(server.report_timestamp ?? server.last_updated)
-  }))
+  // 进度快照会重复包含先返回的站点，保留本轮已接收实时数据的节点。
+  const previous = new Map()
+  if (applied?.size) {
+    for (const server of servers.value) {
+      if (applied.has(server.source) && applied.get(server.source) === data.siteAuthVersions.get(server.source)) {
+        previous.set(serverKey(server), server)
+      }
+    }
+  }
+  const fresh = new Set()
+  const arrived = raw.filter(server => !isRevokedSite(server.source)).map(server => {
+    const key = serverKey(server)
+    if (previous.has(key)) return previous.get(key)
+    fresh.add(key)
+    return {
+      ...server, current_timestamp: current,
+      report_timestamp: normalizeTimestamp(server.report_timestamp ?? server.last_updated)
+    }
+  })
+  servers.value = pending.concat(arrived)
   isLoading.value = false
+  if (!connect) return
+  if (refresh) refresh.applied = data.siteAuthVersions
+  queueUpdates(data.latestReportUpdates.filter(update => fresh.has(`${apiIndexOf(update)}:${update.serverId}`)), 0, current, true)
+  startLiveSocket(data.siteAuthVersions)
+}
+
+function resumeLiveSockets() {
+  if (refresh?.partial) {
+    applySnapshot(refresh.partial, { keepPending: true })
+    refresh.partial = null
+  } else {
+    startLiveSocket()
+  }
 }
 
 async function loadServers() {
   playbackBuffers.clear()
+  revokedSites.clear()
   const initial = isLoading.value
+  const options = { isCurrent: () => mounted }
   try {
     const data = multiSite
       ? await fetchServersAllWithProgress(partial => {
+        refresh.partial = partial
         if (!canConnect()) return
         corsErrorSites.value = [...(partial.corsErrorSites || [])]
-        if (initial && partial.servers?.length) applySnapshot(partial)
-      })
-      : await fetchServersAll()
+        // 首屏已展示的私有节点可能在等候其他站点时失效，此时也要应用空快照。
+        if (initial && (partial.servers?.length || servers.value.length)) applySnapshot(partial, { connect: false })
+        // 保留尚未返回的卡片，只用本轮已返回的站点恢复订阅。
+        if (refresh.progressive) resumeLiveSockets()
+      }, options)
+      : await fetchServersAll(options)
     if (!canConnect() || !data) return
     applySnapshot(data)
     // 等待最终快照，避免以加载中的默认值或部分站点的设置请求汇率。
@@ -536,56 +603,80 @@ async function loadServers() {
       financeRatesRequested = true
       loadFinanceRates()
     }
-    queueUpdates(data.latestReportUpdates, 0, now.value, true)
     if (corsErrorSites.value.length && !corsDialog.value?.open) corsDialog.value?.showModal()
   } catch (error) {
     console.warn('Dashboard refresh failed', error)
+    startLiveSocket()
   } finally {
     if (mounted && !document.hidden) isLoading.value = false
   }
 }
 
 function refreshData() {
-  if (!refreshPromise) refreshPromise = loadServers().finally(() => { refreshPromise = null })
-  return refreshPromise
+  if (!refresh) {
+    refresh = { progressive: !isLoading.value && timedOutSites.size > 0, applied: new Map(), partial: null }
+    refresh.promise = loadServers().finally(() => { refresh = null })
+  } else if (refresh.progressive) {
+    resumeLiveSockets()
+  }
+  return refresh.promise
+}
+
+function closeSiteSocket(index) {
+  liveSockets.get(index)?.socket.close()
+  liveSockets.delete(index)
 }
 
 function stopLiveSockets() {
-  const previous = liveSockets
-  liveSockets = []
-  for (const socket of previous) socket.close()
+  for (const index of liveSockets.keys()) closeSiteSocket(index)
   playbackBuffers.clear()
 }
 
-function startLiveSocket() {
-  if (!canConnect() || liveSockets.length) return
+function startLiveSocket(readySites = refresh?.applied ?? siteAuthVersions) {
+  if (!canConnect()) return
   const groups = new Map()
   for (const server of servers.value) {
     const index = apiIndexOf(server)
-    if (index < 0 || !server.id) continue
+    if (index < 0 || !server.id || !readySites.has(server.source) || isRevokedSite(server.source)) continue
     if (!groups.has(index)) groups.set(index, new Set())
     groups.get(index).add(server.id)
   }
+  for (const [index, { ids, authVersion }] of liveSockets) {
+    const next = groups.get(index)
+    if (next?.size === ids.size && [...ids].every(id => next.has(id)) &&
+      authVersion === siteAuthVersions.get(bases[index])) continue
+    closeSiteSocket(index)
+    for (const id of ids) {
+      if (!next?.has(id)) playbackBuffers.delete(`${index}:${id}`)
+    }
+  }
   for (const [index, ids] of groups) {
+    if (!canConnectSite(index) || liveSockets.has(index)) continue
     const socket = createLiveSocket('all', {
       replay: false,
       timeoutMinutes: normalizeLiveSocketTimeoutMinutes(
-        appConfig?.site_configs?.[index]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes
+        Array.isArray(appConfig?.site_configs)
+          ? appConfig.site_configs[index]?.frontend_ws_timeout_minutes ?? 0
+          : sysConfig.value.frontend_ws_timeout_minutes
       ),
       onMessage(message) {
-        if (message?.type !== 'batchUpdate' || !liveSockets.includes(socket) || !Array.isArray(message.updates)) return
+        if (message?.type !== 'batchUpdate' || liveSockets.get(index)?.socket !== socket || !Array.isArray(message.updates)) return
         queueUpdates(message.updates.filter(update => ids.has(update?.serverId)), index, message.ts)
       },
       onTimeout() {
+        if (liveSockets.get(index)?.socket !== socket) return
+        // createLiveSocket 已关闭超时连接，其余站点继续订阅。
+        liveSockets.delete(index)
+        timedOutSites.add(index)
+        for (const id of ids) playbackBuffers.delete(`${index}:${id}`)
         showLiveTimeoutModal.value = true
-        stopLiveSockets()
       },
       onStatus({ connected }) {
         // 若底层退避计时器与关闭事件交错，立即丢弃过期连接。
-        if (connected && (!canConnect() || !liveSockets.includes(socket))) socket.close()
+        if (connected && (!canConnectSite(index) || liveSockets.get(index)?.socket !== socket)) socket.close()
       }
     }, index, [...ids])
-    liveSockets.push(socket)
+    liveSockets.set(index, { socket, ids, authVersion: siteAuthVersions.get(bases[index]) })
   }
 }
 
@@ -595,44 +686,82 @@ function closeLiveConnection() {
   stopLiveSockets()
 }
 function continueLiveConnection() {
+  timedOutSites.clear()
   showLiveTimeoutModal.value = false
   liveConnectionClosedByUser = false
-  startLiveSocket()
+  if (refresh) refresh.progressive = true
+  resumeLiveSockets()
 }
 
-async function handleVisibility() {
+function handleVisibility() {
   if (document.hidden) {
     stopLiveSockets()
     return
   }
-  if (!canConnect() || liveSockets.length) return
-  await refreshData()
-  if (canConnect()) startLiveSocket()
+  if (liveSockets.size || !bases.some((_, index) => canConnectSite(index))) return
+  return refreshData()
+}
+
+// 后台深链只加载所选站点，首次回到首页时才需要补齐首站。
+async function loadFirstSiteConfig() {
+  const baseUrl = bases[0]
+  const version = getAuthVersion(baseUrl)
+  const isCurrent = () => mounted && version === getAuthVersion(baseUrl)
+  const result = await fetchTurnstileConfigByIndex(0, isCurrent)
+  if (!isCurrent()) return
+  applySiteConfig(appConfig, 0, result.error ? null : result.data, result)
+  notifyAuthChanged(baseUrl, getSiteConfig(appConfig, 0)?.authorization, version)
+}
+
+function applyDashboardConfig(config) {
+  const site = getSiteConfig(config, 0)
+  sysConfig.value = {
+    ...sysConfig.value, ...config, ...site,
+    site_title: (multiSite && getTitle()) || site?.site_title || DEFAULT_SITE_TITLE,
+    theme_options: site?.theme_options ?? {},
+    frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(site?.frontend_ws_timeout_minutes)
+  }
+  configReady = true
+  activateSiteTheme(site)
+}
+
+function handleSiteConfigLoaded({ detail }) {
+  if (!mounted || detail?.index !== 0 || detail.site !== getSiteConfig(appConfig, 0)) return
+  window.removeEventListener('cfsm-site-config-loaded', handleSiteConfigLoaded)
+  applyDashboardConfig(appConfig)
+  // 空槽期间已建立的首站连接使用零超时，仅在需要启用限时时替换它。
+  if (liveSockets.has(0) && sysConfig.value.frontend_ws_timeout_minutes > 0) {
+    closeSiteSocket(0)
+    startLiveSocket()
+  }
 }
 
 onMounted(async () => {
   mounted = true
+  window.addEventListener('storage', handleStorage)
+  window.addEventListener('cfsm-auth-changed', handleAuthChanged)
   window.addEventListener('keydown', focusSearch)
   window.addEventListener('resize', updateWidth)
-  window.addEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
   window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
   document.addEventListener('visibilitychange', handleVisibility)
+  if (Array.isArray(appConfig?.site_configs) && appConfig.site_configs[0] === null) {
+    // 跨标签页登录会使本次请求失效，此时首站配置由抽屉的复核请求补齐。
+    window.addEventListener('cfsm-site-config-loaded', handleSiteConfigLoaded)
+    await loadFirstSiteConfig()
+  }
   const config = appConfig ?? await (fallbackConfigPromise ??= fetchConfig().catch(() => null))
   if (!mounted) return
-  sysConfig.value = {
-    ...sysConfig.value, ...config,
-    site_title: (multiSite && getTitle()) || config?.site_title || DEFAULT_SITE_TITLE,
-    frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(config?.frontend_ws_timeout_minutes)
-  }
-  configReady = true
+  if (!configReady) applyDashboardConfig(config)
   tickTimer = setInterval(runDashboardTick, TICK_MS)
   await handleVisibility()
 })
 
 onUnmounted(() => {
   mounted = false
+  window.removeEventListener('storage', handleStorage)
+  window.removeEventListener('cfsm-auth-changed', handleAuthChanged)
   document.removeEventListener('visibilitychange', handleVisibility)
-  window.removeEventListener('guest-preferences-changed', handleGuestPreferencesChanged)
+  window.removeEventListener('cfsm-site-config-loaded', handleSiteConfigLoaded)
   window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)
   window.removeEventListener('resize', updateWidth)
   window.removeEventListener('keydown', focusSearch)

@@ -1,6 +1,6 @@
 <template>
   <div class="detail-page">
-    <GlassNavbar :title="server.name || trans.loading || 'Loading...'" :theme-options="themeOptions" :api-index="apiIndex" mode="detail" />
+    <GlassNavbar :title="server?.name || trans.loading || 'Loading...'" :theme-options="themeOptions" :api-index="apiIndex" mode="detail" />
 
     <main class="detail-content">
       <nav class="detail-nav">
@@ -321,11 +321,11 @@ import Footer from '../components/Footer.vue'
 import OsIcon from '../components/OsIcon.vue'
 import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
 import { fetchServerDetail, fetchAllHistory, fetchConfig, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
-import { isAdminLoggedIn } from '../utils/http'
-import { reloadForTurnstile } from '../utils/turnstile'
+import { authStorageChange, getAuthRequestSeq, getAuthVersion, getLastAuthSeq, getLastAuthorization, getLastNotifySeq, isAdminLoggedIn } from '../utils/http'
+import { isTurnstileValueEnabled, reloadForTurnstile } from '../utils/turnstile'
 import { getPingTone, getTrafficUsageBytes, parseLoadAvg } from '../composables/useServerCardData'
 import { LONG_TERM_YEARS } from '../utils/finance.js'
-import { getPublicAssetUrl, hasMultipleApiBases, hasConfiguredApiBase } from '../utils/config.js'
+import { getApiBases, getPublicAssetUrl, getServerRouteIndex, hasMultipleApiBases, hasConfiguredApiBase } from '../utils/config.js'
 import { ADMIN_ENTRY_URL } from '../router/adminEntryUrl.js'
 import { Chart, LineController, LineElement, PointElement, CategoryScale, LinearScale, Filler, Tooltip, Legend } from 'chart.js'
 import { t, useTranslation, currentLang } from '../utils/i18n'
@@ -336,6 +336,7 @@ import { PING_LINE_DEFS, computeLatencySummary, parseProbeMetric } from '../util
 import { isDisabledProbeMetric } from '../utils/server.js'
 import { resolvePlaybackCursor } from '../utils/playback.js'
 import { normalizeThemeOptions } from '../utils/themeOptions.js'
+import { activateSiteTheme, getSiteConfig } from '../utils/siteConfig.js'
 
 Chart.register(LineController, LineElement, PointElement, CategoryScale, LinearScale, Filler, Tooltip, Legend)
 
@@ -344,15 +345,11 @@ const router = useRouter()
 const appConfig = inject('appConfig', null)
 
 const serverId = route.params.id || new URLSearchParams(window.location.search).get('id')
-const apiIndex = ref(Number.parseInt(route.query.apiIndex, 10) || 0)
+const bases = getApiBases()
+const apiIndex = computed(() => getServerRouteIndex(route.query))
 
-const getInjectedRuntimeConfig = () => {
-  if (!appConfig) return null
-  if (Array.isArray(appConfig.site_configs) && appConfig.site_configs[apiIndex.value]) {
-    return appConfig.site_configs[apiIndex.value]
-  }
-  return apiIndex.value === 0 ? appConfig : null
-}
+const getInjectedRuntimeConfig = () => apiIndex.value === 0 || Array.isArray(appConfig?.site_configs)
+  ? getSiteConfig(appConfig, apiIndex.value) : null
 
 const themeOptions = ref(normalizeThemeOptions(getInjectedRuntimeConfig()?.theme_options))
 const lineLabels = shallowRef(getInjectedRuntimeConfig() || {})
@@ -372,6 +369,9 @@ const REPORT_CHART_UPDATE_INTERVAL_MS = 30000
 const currentHours = ref(REALTIME_HISTORY_HOURS)
 const lastUpdateText = ref('')
 const config = ref(null)
+let detailAuthVersion
+let detailGeneration = 0
+let inflightDetailSeq = null
 const showLoginModal = ref(false)
 const showLiveTimeoutModal = ref(false)
 const frontendWsTimeoutMinutes = ref(0)
@@ -382,7 +382,7 @@ const isChinese = computed(() => currentLang.value.startsWith('zh'))
 const backLabel = computed(() => !trans.value.back || trans.value.back === 'cd ..' ? 'Back' : trans.value.back)
 const flagFailed = ref(false)
 const flagUrl = computed(() => {
-  const code = getFlagRegionCode(server.value.region)
+  const code = getFlagRegionCode(server.value?.region)
   return code && code !== 'xx' ? getPublicAssetUrl(`flags/${code}.svg`) : ''
 })
 watch(flagUrl, () => { flagFailed.value = false })
@@ -536,7 +536,7 @@ const parseGpuInfo = (raw) => {
   return []
 }
 
-const gpuInfoList = computed(() => parseGpuInfo(server.value.gpu_info))
+const gpuInfoList = computed(() => parseGpuInfo(server.value?.gpu_info))
 
 const gpuInfoText = computed(() => {
   const list = gpuInfoList.value
@@ -687,6 +687,7 @@ watch([() => route.query.focus, historyLoaded, hasPingData], async ([focus, load
 const trafficUsageBytes = computed(() => getTrafficUsageBytes(server.value))
 
 const safeDestroyCharts = () => {
+  lastGpuSignature = ''
   try {
     for (const key of Object.keys(charts)) {
       if (charts[key]) { charts[key].destroy(); charts[key] = null }
@@ -1174,15 +1175,17 @@ const getChartAccessor = (key, dataset, index) => GPU_DETAIL_CHART_KEYS.includes
   ? gpuFieldAccessor(dataset.gpuId, key)
   : chartAccessors[key][index]
 
-const renderHistory = (rows) => {
+const renderHistory = (rows, includeLatest = true) => {
+  if (!server.value) return
   lastReportChartUpdateTime = rows.at(-1)?.timestamp ?? 0
   rebuildGpuChartDatasets(true)
-  const latest = normalizeMetricTimestamp(server.value.last_updated)
+  const latest = includeLatest && normalizeMetricTimestamp(server.value.last_updated)
   const probeRows = rows.length || !latest ? rows : [{ ...server.value, timestamp: latest }]
   const sources = { ping: probeRows, loss: probeRows, diskIo: rows.filter(hasValidDiskIoPayload) }
   hasDiskIoData.value = sources.diskIo.length > 0 || hasValidDiskIoPayload(server.value)
 
   for (const [key, chart] of Object.entries(charts)) {
+    if (!chart) continue
     const source = sources[key] || rows
     chart.data.datasets.forEach((dataset, index) => {
       const read = getChartAccessor(key, dataset, index)
@@ -1195,14 +1198,42 @@ const renderHistory = (rows) => {
 }
 
 let historyRequest = 0
+let latestHistoryStart = 0
 let displayedHours = REALTIME_HISTORY_HOURS
+let needsHistoryReload = false
+
+const hasRestrictedHistory = () => currentHours.value > 24 || displayedHours > 24
+
+const clearHistory = ({ keepRanges = false } = {}) => {
+  historyRequest++
+  historyPending.value = false
+  if (!keepRanges) historyLoaded.value = false
+  needsHistoryReload = keepRanges
+  historyRows.value = []
+  if (hasRestrictedHistory()) currentHours.value = displayedHours = REALTIME_HISTORY_HOURS
+}
+
+const discardRestrictedHistory = () => {
+  if (!hasRestrictedHistory()) return
+  clearHistory({ keepRanges: true })
+  if (chartsReady.value && server.value) renderHistory([], false)
+}
 
 const loadAllHistory = async (hours) => {
   const request = ++historyRequest
+  latestHistoryStart = request
+  needsHistoryReload = false
+  const index = apiIndex.value
+  const baseUrl = bases[index]
+  const authVersion = getAuthVersion(baseUrl)
+  const isCurrent = () => !unmounted && index === apiIndex.value && request === historyRequest
+  currentHours.value = hours
   historyPending.value = true
   try {
-    const allData = await fetchAllHistory(serverId, hours, apiIndex.value)
-    if (unmounted || request !== historyRequest) return
+    const allData = await fetchAllHistory(serverId, hours, index, { isCurrent })
+    if (!isCurrent() || !server.value) return
+    if (hours > 24 && (authVersion !== getAuthVersion(baseUrl) || !isAuthorized())) return discardRestrictedHistory()
+    if (hasStaleAuthorizedDetail()) return
     const rows = allData
       .map(row => ({ ...row, timestamp: normalizeMetricTimestamp(row.timestamp), gpu_info: parseGpuInfo(row.gpu_info) }))
       .filter(row => row.timestamp !== null)
@@ -1212,11 +1243,18 @@ const loadAllHistory = async (hours) => {
     renderHistory(rows)
     displayedHours = hours
   } catch (e) {
-    if (unmounted || request !== historyRequest) return
-    currentHours.value = displayedHours
+    // 旧会话的错误不提示，但仍须撤销本次未成功的范围选择。
+    if (isCurrent()) currentHours.value = displayedHours
     if (e?.status === 401) {
+      // 本次 401 会先同步撤权并取消历史请求，只有它携带撤权后的新版本。
+      if (unmounted || index !== apiIndex.value || request !== latestHistoryStart ||
+        e.authVersion == null || e.authVersion !== getAuthVersion(baseUrl)) return
+      if (server.value) historyLoaded.value = true
       showLoginModal.value = true
-    } else if (e?.status === 403 && appConfig?.turnstile_enabled) {
+      return
+    }
+    if (!isCurrent() || authVersion !== getAuthVersion(baseUrl)) return
+    if (e?.status === 403 && isTurnstileValueEnabled(getInjectedRuntimeConfig()?.turnstile_enabled)) {
       historyVerificationFailed.value = !reloadForTurnstile()
     } else if (e?.status === 409 || e?.message === 'databaseUpgradeRequired') {
       if (!databaseUpgradeAlertShown) {
@@ -1227,9 +1265,9 @@ const loadAllHistory = async (hours) => {
       console.error('Load history failed', e)
     }
   } finally {
-    if (!unmounted && request === historyRequest) {
+    if (isCurrent()) {
       historyPending.value = false
-      historyLoaded.value = true
+      historyLoaded.value = !!server.value
     }
   }
 }
@@ -1433,8 +1471,33 @@ const shouldMergeIncomingField = (key, mergeMode) => {
 
 const fetchCurrentStatus = async (incomingData, { mergeMode = 'all', chartMode = 'all' } = {}) => {
   try {
-    const data = incomingData || await fetchServerDetail(serverId, apiIndex.value)
-    if (!data || unmounted || (chartsReady.value && !canOpenLiveConnection())) return null
+    const index = apiIndex.value
+    const authVersion = getAuthVersion(bases[index])
+    const generation = detailGeneration
+    const isCurrent = () => !unmounted && apiIndex.value === index && generation === detailGeneration
+    const applyDetail = data => {
+      if (!data || (resyncing && (!canRefreshDetail() || authVersion !== getAuthVersion(bases[index])))) return null
+      now.value = Date.now()
+      config.value = data.sysConfig || null
+      detailAuthVersion = authVersion
+      summaryServer.value = { ...data }
+      server.value = data
+      // 详情已接收，随后同步发布的访客权限通知不能中断本次初始化。
+      inflightDetailSeq = null
+      return data
+    }
+    let data = incomingData
+    if (!data) {
+      const pending = fetchServerDetail(serverId, index, { isCurrent, applyDetail })
+      const seq = getAuthRequestSeq(bases[index])
+      inflightDetailSeq = seq
+      try {
+        data = await pending
+      } finally {
+        if (inflightDetailSeq === seq) inflightDetailSeq = null
+      }
+    }
+    if (!data || !isCurrent() || !server.value || (chartsReady.value && !canRefreshDetail())) return null
 
     const hasValidIncomingDiskIo = markDiskIoDataAvailable(data)
     if (incomingData) {
@@ -1443,11 +1506,8 @@ const fetchCurrentStatus = async (incomingData, { mergeMode = 'all', chartMode =
         if (isDiskIoField(key) && !hasValidIncomingDiskIo) continue
         server.value[key] = data[key]
       }
-    } else {
-      now.value = Date.now()
-      config.value = data.sysConfig || null
-      summaryServer.value = { ...data }
-      server.value = data
+    } else if (authVersion === getAuthVersion(bases[index]) && config.value?.authorization === false && !isAuthorized()) {
+      discardRestrictedHistory()
     }
 
     const dataTimestamp = normalizeMetricTimestamp(data.last_updated)
@@ -1464,14 +1524,32 @@ const fetchCurrentStatus = async (incomingData, { mergeMode = 'all', chartMode =
   }
 }
 
+const detailAuthorization = () => config.value?.authorization ?? server.value?.sysConfig?.authorization
+const hasConfirmedCurrentAuth = () => {
+  const baseUrl = bases[apiIndex.value]
+  return !!baseUrl && getLastAuthSeq(baseUrl) > 0 && getLastAuthorization(baseUrl) === true
+}
+const hasStaleAuthorizedDetail = () => detailAuthorization() === true &&
+  detailAuthVersion !== getAuthVersion(bases[apiIndex.value]) && !hasConfirmedCurrentAuth()
+
+const isAuthorized = () => {
+  const baseUrl = bases[apiIndex.value]
+  if (!baseUrl || !server.value) return false
+  const site = getInjectedRuntimeConfig()
+  if (typeof site?.authorization === 'boolean' && !site.config_unavailable) return site.authorization
+  // 配置槽仍为空时可使用详情确认的 Cookie 会话，退出后不能复用旧快照。
+  const confirmed = detailAuthorization()
+  if (typeof confirmed === 'boolean') return confirmed && !hasStaleAuthorizedDetail()
+  return !site?.config_unavailable && isAdminLoggedIn(baseUrl)
+}
+
 const setTimeRange = (hours) => {
   if (hours === currentHours.value || !timeOptions.some(option => option.hours === hours)) return
-  if (hours > 24 && !isAdminLoggedIn()) {
+  if (hours > 24 && !isAuthorized()) {
     showLoginModal.value = true
     return
   }
   clearLatestReportReplayTimers()
-  currentHours.value = hours
   loadAllHistory(hours)
 }
 
@@ -1491,8 +1569,62 @@ let needsVisibilitySync = document.hidden
 let initialLoaded = false
 let initInProgress = false
 
-const canOpenLiveConnection = () => !unmounted && !document.hidden &&
+// 旧授权失效后仍可请求新的公开详情，只有确认可用的详情才能恢复实时连接。
+const canRefreshDetail = () => !unmounted && !document.hidden &&
   !liveConnectionClosedByUser && !showLiveTimeoutModal.value
+const canOpenLiveConnection = () => canRefreshDetail() && !loadFailed.value && !hasStaleAuthorizedDetail()
+
+const interruptDetailLoad = () => {
+  detailGeneration++
+  inflightDetailSeq = null
+  initInProgress = resyncing = false
+  if (!initialLoaded) {
+    loading.value = false
+    loadFailed.value = true
+  }
+}
+
+const discardStaleDetail = (revoked = false, keepRequest = false) => {
+  if (detailAuthorization() !== true || (!revoked && !hasStaleAuthorizedDetail())) return false
+  initialLoaded = false
+  if (keepRequest) loading.value = true
+  else interruptDetailLoad()
+  liveSocket?.close()
+  liveSocket = null
+  clearLatestReportReplayTimers()
+  chartsReady.value = false
+  safeDestroyCharts()
+  clearHistory()
+  server.value = summaryServer.value = config.value = null
+  return true
+}
+
+const revokeDetailAccess = (notifySeq = null) => {
+  // 旧配置可以撤销已展示的权限，但不能取消之后发出的详情请求。
+  const keepRequest = inflightDetailSeq !== null && notifySeq !== null && notifySeq < inflightDetailSeq
+  if (discardStaleDetail(true, keepRequest)) return
+  if (inflightDetailSeq !== null && !keepRequest) interruptDetailLoad()
+  discardRestrictedHistory()
+}
+
+const handleStorage = event => {
+  const change = authStorageChange(event)
+  if (event.key !== null && !(change?.revoked && change.baseUrl === bases[apiIndex.value])) return
+  revokeDetailAccess()
+}
+
+const handleAuthChanged = ({ detail }) => {
+  if (!detail || detail.baseUrl !== bases[apiIndex.value]) return
+  if (detail.authorized === true) {
+    if (detail.authVersion === getAuthVersion(detail.baseUrl) && detailAuthorization() === true) {
+      detailAuthVersion = detail.authVersion
+    }
+    return
+  }
+  if (detail.authorized === false) revokeDetailAccess(getLastNotifySeq(detail.baseUrl))
+}
+
+const refreshInterrupted = generation => unmounted || generation !== detailGeneration || discardStaleDetail()
 
 const openLiveConnection = () => {
   if (!canOpenLiveConnection()) return
@@ -1519,18 +1651,22 @@ const handleVisibility = async () => {
     liveSocket?.close()
     return
   }
-  if (!canOpenLiveConnection() || resyncing || initInProgress) return
+  if (!canRefreshDetail() || resyncing || initInProgress) return
   if (!initialLoaded) return init()
   if (!needsVisibilitySync) return
+  const generation = detailGeneration
   resyncing = true
   try {
     const latest = await fetchCurrentStatus()
-    if (!canOpenLiveConnection()) return
+    if (refreshInterrupted(generation) || !canOpenLiveConnection()) return
+    // 旧配置撤权时已销毁私有详情的图表，直接用较新的响应重建。
+    if (!initialLoaded) return init(latest)
     needsVisibilitySync = false
+    if ((!historyLoaded.value || needsHistoryReload) && !historyPending.value) loadAllHistory(REALTIME_HISTORY_HOURS)
     if (latest) replayLatestReportUpdates(latest)
     openLiveConnection()
   } finally {
-    resyncing = false
+    if (generation === detailGeneration) resyncing = false
   }
 }
 
@@ -1563,8 +1699,12 @@ const handleLiveMessage = (msg) => {
 
 const loadThemeOptionsFromConfig = async () => {
   try {
-    const runtimeConfig = appConfig ? getInjectedRuntimeConfig() : await fetchConfig(apiIndex.value)
-    if (unmounted || !runtimeConfig) return
+    const index = apiIndex.value
+    const isCurrent = () => !unmounted && apiIndex.value === index
+    const runtimeConfig = appConfig ? getInjectedRuntimeConfig() : await fetchConfig(index, isCurrent)
+    if (!isCurrent()) return
+    activateSiteTheme(runtimeConfig)
+    if (!runtimeConfig) return
     lineLabels.value = runtimeConfig
     frontendWsTimeoutMinutes.value = normalizeLiveSocketTimeoutMinutes(runtimeConfig.frontend_ws_timeout_minutes)
     themeOptions.value = normalizeThemeOptions(runtimeConfig.theme_options)
@@ -1574,12 +1714,18 @@ const loadThemeOptionsFromConfig = async () => {
 }
 
 let themeConfigPromise
-const init = async () => {
-  if (initialLoaded || initInProgress || !canOpenLiveConnection()) return
+const init = async (detail) => {
+  if (initialLoaded || initInProgress || !canRefreshDetail()) return
+  if (apiIndex.value < 0) {
+    loading.value = false
+    loadFailed.value = true
+    return
+  }
   if (!serverId || String(serverId).toLowerCase() === 'all') {
     router.push('/')
     return
   }
+  const generation = detailGeneration
   initInProgress = true
   needsVisibilitySync = false
   loading.value = true
@@ -1587,23 +1733,24 @@ const init = async () => {
   let initialData
   try {
     const [data] = await Promise.all([
-      fetchCurrentStatus(),
+      detail === undefined ? fetchCurrentStatus() : detail,
       themeConfigPromise ??= loadThemeOptionsFromConfig()
     ])
-    if (unmounted) return
+    if (refreshInterrupted(generation)) return
     initialData = data
     loadFailed.value = !initialData
     loading.value = false
     if (initialData) {
       await nextTick()
-      if (unmounted) return
+      if (refreshInterrupted(generation)) return
       initCharts()
       chartsReady.value = true
       await loadAllHistory(currentHours.value)
+      if (refreshInterrupted(generation)) return
       initialLoaded = true
     }
   } finally {
-    initInProgress = false
+    if (generation === detailGeneration) initInProgress = false
   }
   if (!canOpenLiveConnection()) return
   if (needsVisibilitySync) return handleVisibility()
@@ -1613,6 +1760,8 @@ const init = async () => {
 }
 
 onMounted(() => {
+  window.addEventListener('storage', handleStorage)
+  window.addEventListener('cfsm-auth-changed', handleAuthChanged)
   window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
   document.addEventListener('visibilitychange', handleVisibility)
   // 上报中断后也能按时间显示离线，仅刷新本地时钟。
@@ -1625,6 +1774,8 @@ onMounted(() => {
 onUnmounted(() => {
   unmounted = true
   clearInterval(clockTimer)
+  window.removeEventListener('storage', handleStorage)
+  window.removeEventListener('cfsm-auth-changed', handleAuthChanged)
   window.removeEventListener('theme-options-changed', handleThemeOptionsChanged)
   document.removeEventListener('visibilitychange', handleVisibility)
   liveSocket?.close()

@@ -66,7 +66,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { onScopeDispose, ref } from 'vue'
 import { adminApi } from '../../../utils/api'
 import { parseServerBackup } from '../../../utils/backup'
 
@@ -86,13 +86,19 @@ const importResult = ref(null)
 const exportNotice = ref(null)
 
 const emptyResult = () => ({ success: false, imported: 0, skipped: 0, skippedIds: [] })
+let disposed = false
+onScopeDispose(() => { disposed = true })
 
 const handleExport = async () => {
+  if (props.dbLoading || disposed) return
+  const index = props.selectedApiIndex
+  const isCurrent = () => !disposed && props.selectedApiIndex === index
   exporting.value = true
   importResult.value = null
   exportNotice.value = null
   try {
-    const result = await adminApi({ action: 'export_servers' }, props.selectedApiIndex)
+    const result = await adminApi({ action: 'export_servers' }, index, { autoRedirect: false, isCurrent })
+    if (!isCurrent()) return
     if (result.error || !result.data || !Array.isArray(result.data.servers)) {
       // 后端返回的是错误码，能翻译就翻译，不能就用通用失败文案
       exportNotice.value = {
@@ -129,6 +135,9 @@ const handleExport = async () => {
 }
 
 const handleFileSelect = async (event) => {
+  if (props.dbLoading || disposed) return
+  const index = props.selectedApiIndex
+  const isCurrent = () => !disposed && props.selectedApiIndex === index
   const file = event.target.files[0]
   if (!file) return
 
@@ -137,6 +146,7 @@ const handleFileSelect = async (event) => {
 
   try {
     const text = await file.text()
+    if (!isCurrent() || props.dbLoading) return
     // 旧版纯服务器数组与新备份 { servers, settings } 都支持
     const { servers, settings } = parseServerBackup(text)
 
@@ -145,7 +155,8 @@ const handleFileSelect = async (event) => {
       return
     }
 
-    const result = await adminApi({ action: 'import_servers', servers, settings }, props.selectedApiIndex)
+    const result = await adminApi({ action: 'import_servers', servers, settings }, index, { autoRedirect: false, isCurrent })
+    if (!isCurrent()) return
     if (!result.error && result.data) {
       importResult.value = {
         success: result.data.success,

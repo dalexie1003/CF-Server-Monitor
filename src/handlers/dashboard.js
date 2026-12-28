@@ -205,6 +205,7 @@ export async function handleServerAPI(request, env, sys) {
   mergeMetricsIntoServer(server, latestMetrics);
   server.latestReportUpdates = realtimeState.latestReportUpdates;
   server.sysConfig = {
+    authorization: isLoggedIn,
     long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points))
   };
   
@@ -280,6 +281,7 @@ export async function handleServersAPI(request, env, sys) {
     },
     regionStats,
     sysConfig: {
+      authorization: isLoggedIn,
       show_price: sys.show_price === 'true',
       show_expire: sys.show_expire === 'true',
       show_tf: sys.show_tf === 'true',

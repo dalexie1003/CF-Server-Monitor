@@ -3,7 +3,7 @@ let wsBase = null
 let title = ''
 let configuredApiBase = false
 
-const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '')
+export const stripTrailingSlash = (s) => String(s || '').replace(/\/+$/, '')
 
 const computeWsBase = (origin) => {
   try {
@@ -58,6 +58,27 @@ export const getWsBase = () => {
 
 export const hasMultipleApiBases = () => {
   return getApiBases().length > 1
+}
+
+export const normalizeAdminApiIndex = value => {
+  if (value === undefined || value === '') return 0
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return -1
+  const index = Number(value)
+  return Number.isInteger(index) && index >= 0 && index < getApiBases().length ? index : -1
+}
+
+export const getAdminRouteIndex = query => {
+  if (query.apiIndex !== undefined) return normalizeAdminApiIndex(query.apiIndex)
+  const values = new URLSearchParams(window.location.search).getAll('apiIndex')
+  return values.length > 1 ? -1 : normalizeAdminApiIndex(values[0])
+}
+
+export const getServerRouteIndex = query => {
+  const value = query.apiIndex
+  if (value === undefined) return 0
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return -1
+  const index = Number(value)
+  return Number.isSafeInteger(index) && index < getApiBases().length ? index : -1
 }
 
 export const hasConfiguredApiBase = () => configuredApiBase

@@ -19,10 +19,23 @@
 
 <script setup>
 import { computed, inject, onMounted, onUnmounted, ref, shallowRef, watch, watchEffect } from 'vue'
+import { useRoute } from 'vue-router'
+import { getAdminRouteIndex, getServerRouteIndex } from '../utils/config'
+import { getSiteConfig, isValidSiteConfig } from '../utils/siteConfig'
 import { isVideoUrl, parseWallpaperUrls, resolveGlassThemeOptions } from '../utils/themeOptions'
 
 const appConfig = inject('appConfig', {})
-const options = shallowRef(resolveGlassThemeOptions(appConfig.theme_options))
+const route = useRoute()
+const currentSite = () => {
+  if (!route?.name) return appConfig
+  if (route.name === 'Server') return getSiteConfig(appConfig, getServerRouteIndex(route.query))
+  if (route.name === 'Admin') {
+    const site = getSiteConfig(appConfig, getAdminRouteIndex(route.query))
+    return isValidSiteConfig(site) ? site : null
+  }
+  return getSiteConfig(appConfig, 0)
+}
+const options = shallowRef(resolveGlassThemeOptions(currentSite()?.theme_options))
 const updateOptions = event => { options.value = resolveGlassThemeOptions(event.detail) }
 const media = window.matchMedia?.('(min-width: 768px)')
 const desktop = ref(media?.matches ?? window.innerWidth >= 768)
@@ -30,8 +43,9 @@ const updateSize = () => { desktop.value = media?.matches ?? window.innerWidth >
 const poster = computed(() => isVideoUrl(options.value.bg_poster_url) ? '' : options.value.bg_poster_url)
 const sources = computed(() => {
   const skipVideos = !desktop.value && options.value.mobile_disable_video_bg
-  const candidates = [options.value.bg_desktop_urls, appConfig.custom_bg]
-  if (!desktop.value) candidates.unshift(options.value.bg_mobile_urls, appConfig.custom_bg_mobile)
+  const site = currentSite()
+  const candidates = [options.value.bg_desktop_urls, site?.custom_bg]
+  if (!desktop.value) candidates.unshift(options.value.bg_mobile_urls, site?.custom_bg_mobile)
   for (const raw of candidates) {
     const urls = parseWallpaperUrls(raw).filter(url => !skipVideos || !isVideoUrl(url))
     if (urls.length) return urls

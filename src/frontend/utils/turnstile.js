@@ -76,12 +76,15 @@ export const fetchAllTurnstileConfigs = async () => {
   return results
 }
 
-export const fetchTurnstileConfigByIndex = async (apiIndex = 0) => {
+export const fetchTurnstileConfigByIndex = async (apiIndex = 0, isCurrent, { broadcastAuthSync } = {}) => {
   return http.getByIndex('/api/config', apiIndex, {
     includeAuth: true,
     includeTurnstile: false,
     includeTurnstileVerified: false,
-    autoRedirect: false
+    autoRedirect: false,
+    broadcastAuthSync,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+    isCurrent
   })
 }
 
